@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+config.json
+*.log
+.overlay-state.json
+.overlay-state.json.tmp
+.overlay-quit.request
+overlay-*.png
