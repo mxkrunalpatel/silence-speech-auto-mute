@@ -70,7 +70,12 @@ Last updated: 2026-12-11 (evening session)
 - **Upstream PR: https://github.com/vertopolkaLF/silence/pull/78**
   Its build workflow sits in "action required" — fork PRs need a
   maintainer to approve the Actions run before it compiles there.
-  Locally, the Rust detector was type-checked with rustc (no errors);
-  full-app compile is CI's job once approved.
+  Locally verified: Rust detector unit tests **5/5 pass** (run via a
+  GNU-target standalone build: speech confirms, clicks never confirm,
+  silence times out, speech+typing confirms, resampler correct).
+  A full `cargo check` on this PC is blocked by Windows Smart App
+  Control (error 4551 on unsigned build-script binaries) — hundreds
+  of deps compiled fine before the policy stopped it; that is an
+  environment limit, so the full-app compile is CI's job upstream.
 - Companion repo PR (this project) was merged:
   https://github.com/mxkrunalpatel/silence-speech-auto-mute/pull/1
