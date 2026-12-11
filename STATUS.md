@@ -60,12 +60,17 @@ Last updated: 2026-12-11 (evening session)
   the 5 s speech rule simply fires first while you talk/type.
 - Whispering mostly won't count as speech (unvoiced) — normal voice will.
 
-## Silence fork (Rust) — in progress
+## Silence fork (Rust) — PR open, CI awaiting maintainer approval
 
 - Fork: `mxkrunalpatel/silence`, branch `feat/speech-silence-auto-mute`.
 - Adds Auto-Mute settings "Mute after 5 s without speech" (seconds
-  adjustable), WASAPI listening thread, same classifier in Rust with
-  unit tests. Start-with-Windows and the adjustable always-on-top
+  adjustable 1–120), WASAPI listening thread, same classifier in Rust
+  with unit tests. Start-with-Windows and the adjustable always-on-top
   overlay already exist in Silence, so the PR reuses them.
-- PR opened against `vertopolkaLF/silence` once pushed (link in the
-  PR description of the companion repo / final chat summary).
+- **Upstream PR: https://github.com/vertopolkaLF/silence/pull/78**
+  Its build workflow sits in "action required" — fork PRs need a
+  maintainer to approve the Actions run before it compiles there.
+  Locally, the Rust detector was type-checked with rustc (no errors);
+  full-app compile is CI's job once approved.
+- Companion repo PR (this project) was merged:
+  https://github.com/mxkrunalpatel/silence-speech-auto-mute/pull/1
