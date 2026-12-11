@@ -1,0 +1,322 @@
+"""Always-on-top corner mic-status icon for Speech Auto-Mute.
+
+A tiny borderless window that floats above everything (including
+games, subject to the app granting topmost) showing:
+
+  green  "MIC LIVE"      -- microphones are open; shows the
+                            auto-mute countdown while it runs
+  red    "MIC MUTED"     -- all microphones muted
+  grey   "NO MIC"        -- no active microphone found
+
+Adjust it by right-clicking: Small/Medium/Large, corner position,
+opacity, click-through on/off, or hide it entirely. Drag it with the
+left mouse button to put it wherever you like (position is kept
+while the app runs). Mouse wheel also resizes it.
+
+Silence itself already has a similar overlay (Settings -> Overlay);
+this one belongs to the companion so the companion is useful even
+on its own. Turn off whichever you do not want -- never both at once
+unless you enjoy duplicate icons.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+log = logging.getLogger("speech_automute.overlay")
+
+# Opacity cycle values for the right-click menu.
+OPACITIES = [1.0, 0.85, 0.7, 0.5]
+SIZES = {"Small": 0.75, "Medium": 1.0, "Large": 1.45}
+
+
+class StatusOverlay:
+    """Tk overlay running in its own thread.
+
+    `get_status` is called with no arguments and must return a dict:
+        {"state": "live"|"muted"|"unknown", "countdown": float|None}
+    Callbacks (all optional): on_hide(), on_quit()
+    """
+
+    def __init__(self, get_status, scale: float = 1.0, on_hide=None, on_quit=None):
+        self._get_status = get_status
+        self._scale = float(scale)
+        self._on_hide = on_hide
+        self._on_quit = on_quit
+        self._thread: threading.Thread | None = None
+        self._quit_requested = threading.Event()
+        self._root = None
+
+    # -- lifecycle ---------------------------------------------------
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="overlay", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._quit_requested.set()
+        root = self._root
+        if root is not None:
+            try:
+                root.after(0, root.destroy)
+            except Exception:
+                pass
+
+    # -- Tk body (own thread) ---------------------------------------
+    def _run(self) -> None:
+        try:
+            import tkinter as tk
+        except Exception as exc:  # pragma: no cover - Tk missing
+            log.warning("overlay unavailable (no Tk): %s", exc)
+            return
+
+        root = tk.Tk()
+        self._root = root
+        root.title("Speech Auto-Mute status")
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        root.configure(bg="#111111")
+
+        scale = [self._scale]
+        opacity = [1.0]
+        click_through = [False]
+        drag_offset = [0, 0]
+        hidden = [False]
+
+        label = tk.Label(
+            root, text="…", font=("Segoe UI", 11, "bold"),
+            fg="#ffffff", bg="#111111", padx=10, pady=6,
+        )
+        label.pack()
+
+        def apply_scale() -> None:
+            s = scale[0]
+            label.config(font=("Segoe UI", max(8, int(round(11 * s))), "bold"),
+                         padx=int(round(10 * s)), pady=int(round(6 * s)))
+            root.update_idletasks()
+            if anchor[0]:
+                place(anchor[0])
+
+        # Corner the window is anchored to ("top-right" initially).
+        # Dragging sets this to None: the user owns the position then.
+        anchor = ["top-right"]
+
+        def place(corner: str) -> None:
+            anchor[0] = corner
+            root.update_idletasks()
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            w, h = root.winfo_width(), root.winfo_height()
+            margin = 12
+            x = margin if "left" in corner else sw - w - margin
+            y = margin if "top" in corner else sh - h - margin
+            root.geometry(f"+{x}+{y}")
+
+        def set_click_through(on: bool) -> None:
+            click_through[0] = on
+            try:
+                import ctypes
+
+                hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+                if not hwnd:
+                    hwnd = root.winfo_id()
+                GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT = -20, 0x80000, 0x20
+                style = ctypes.windll.user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                if on:
+                    style |= WS_EX_LAYERED | WS_EX_TRANSPARENT
+                else:
+                    style &= ~WS_EX_TRANSPARENT
+                ctypes.windll.user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
+            except Exception as exc:
+                log.warning("click-through toggle failed: %s", exc)
+
+        def do_hide() -> None:
+            hidden[0] = True
+            root.withdraw()
+            if self._on_hide:
+                self._on_hide()
+
+        def do_quit() -> None:
+            self._quit_requested.set()
+            if self._on_quit:
+                self._on_quit()
+            root.destroy()
+
+        menu = tk.Menu(root, tearoff=0)
+        size_menu = tk.Menu(menu, tearoff=0)
+        for name, val in SIZES.items():
+            size_menu.add_command(
+                label=name,
+                command=lambda v=val: (scale.__setitem__(0, v), apply_scale()),
+            )
+        menu.add_cascade(label="Size", menu=size_menu)
+        pos_menu = tk.Menu(menu, tearoff=0)
+        for corner in ("Top-right", "Top-left", "Bottom-right", "Bottom-left"):
+            pos_menu.add_command(
+                label=corner, command=lambda c=corner: place(c.lower())
+            )
+        menu.add_cascade(label="Move to corner", menu=pos_menu)
+        menu.add_command(
+            label="Opacity: cycle",
+            command=lambda: (
+                opacity.__setitem__(
+                    0, OPACITIES[(OPACITIES.index(opacity[0]) + 1) % len(OPACITIES)]
+                ),
+                root.attributes("-alpha", opacity[0]),
+            ),
+        )
+        menu.add_command(label="Click-through: toggle",
+                         command=lambda: set_click_through(not click_through[0]))
+        menu.add_separator()
+        menu.add_command(label="Hide icon (app keeps running)", command=do_hide)
+        menu.add_command(label="Quit Speech Auto-Mute", command=do_quit)
+
+        def on_button1(event):
+            if not click_through[0]:
+                drag_offset[0] = event.x
+                drag_offset[1] = event.y
+
+        def on_motion(event):
+            if click_through[0]:
+                return
+            anchor[0] = None  # user dragged it; stop corner-snapping
+            x = root.winfo_rootx() + event.x - drag_offset[0]
+            y = root.winfo_rooty() + event.y - drag_offset[1]
+            root.geometry(f"+{x}+{y}")
+
+        def on_button3(event):
+            if not click_through[0]:
+                try:
+                    menu.tk_popup(event.x_root, event.y_root)
+                finally:
+                    menu.grab_release()
+
+        def on_wheel(event):
+            if click_through[0]:
+                return
+            step = 0.15 if event.delta > 0 else -0.15
+            scale[0] = min(2.0, max(0.5, scale[0] + step))
+            apply_scale()
+
+        for widget in (root, label):
+            widget.bind("<Button-1>", on_button1)
+            widget.bind("<B1-Motion>", on_motion)
+            widget.bind("<Button-3>", on_button3)
+            widget.bind("<MouseWheel>", on_wheel)
+
+        last_text = [None]
+        last_colors = [None]
+
+        def refresh() -> None:
+            if self._quit_requested.is_set() or hidden[0]:
+                return
+            try:
+                status = self._get_status() or {}
+            except Exception:
+                status = {}
+            state = status.get("state", "unknown")
+            countdown = status.get("countdown")
+            if state == "live":
+                bg, fg = "#14532d", "#bbf7d0"
+                text = "● MIC LIVE"
+                if countdown is not None:
+                    text += f"  ·  mute in {countdown:.0f}s"
+            elif state == "muted":
+                bg, fg, text = "#7f1d1d", "#fecaca", "● MIC MUTED"
+            else:
+                bg, fg, text = "#27272a", "#d4d4d8", "● NO MIC"
+            key = (text, bg, fg)
+            if key != last_colors[0]:
+                last_colors[0] = key
+                root.configure(bg=bg)
+                label.configure(text=text, bg=bg, fg=fg)
+                if anchor[0]:  # text length changed: keep the same corner
+                    place(anchor[0])
+            elif text != last_text[0]:
+                label.configure(text=text)
+                if anchor[0]:
+                    place(anchor[0])
+            last_text[0] = text
+            root.after(250, refresh)
+
+        apply_scale()
+        refresh()  # sets the real text first, then anchors by its true width
+        place("top-right")
+        try:
+            root.mainloop()
+        except Exception as exc:  # pragma: no cover
+            log.warning("overlay window ended: %s", exc)
+        finally:
+            self._root = None
+
+
+def demo() -> None:  # pragma: no cover - manual visual check
+    """Cycle fake states so you can see/adjust the icon: python overlay.py"""
+    start = time.monotonic()
+
+    def status():
+        phase = int(time.monotonic() - start) % 3
+        if phase == 0:
+            left = 5 - (time.monotonic() - start) % 5
+            return {"state": "live", "countdown": left}
+        if phase == 1:
+            return {"state": "muted", "countdown": None}
+        return {"state": "unknown", "countdown": None}
+
+    ov = StatusOverlay(status)
+    ov.start()
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        ov.stop()
+
+
+def file_demo(state_file: str, quit_file: str | None, scale: float = 1.0) -> None:  # pragma: no cover
+    """Companion mode: read status JSON written by speech_automute.py.
+
+    The overlay runs as its own process (not a thread) because Tk
+    windows created in a thread of the background (pythonw, scheduled
+    task) process were created but never painted on this machine.
+    """
+    import json
+
+    def read_status():
+        try:
+            with open(state_file, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {"state": "unknown", "countdown": None}
+
+    def on_quit():
+        if quit_file:
+            try:
+                with open(quit_file, "w", encoding="utf-8") as fh:
+                    fh.write("quit")
+            except Exception:
+                pass
+
+    ov = StatusOverlay(read_status, scale=scale, on_quit=on_quit)
+    ov.start()
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        ov.stop()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state-file")
+    parser.add_argument("--quit-file")
+    parser.add_argument("--scale", type=float, default=1.0)
+    args = parser.parse_args()
+    if args.state_file:
+        file_demo(args.state_file, args.quit_file, args.scale)
+    else:
+        demo()

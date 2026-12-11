@@ -1,0 +1,581 @@
+"""Speech Auto-Mute companion for Silence (Windows).
+
+What it does, in plain terms
+----------------------------
+* Starts with Windows (install with install.ps1).
+* Listens to your default microphone and decides, frame by frame,
+  whether someone is actually *speaking* -- keyboard clicks and
+  other noise do not count (see classifier.py).
+* If nobody has spoken for 5 seconds (configurable) while the mic
+  is live, it mutes ALL active microphones in Windows, in every app
+  at once -- the same endpoints Silence controls.
+* Unmute with your Silence hotkey Alt+Q (already set up in Silence;
+  Alt+Z force-mutes). The moment the mic goes live again, the
+  5-second countdown restarts.
+* Shows a small always-on-top corner icon (overlay.py): green when
+  live (with the countdown), red when muted, grey when no mic.
+
+It stores nothing, records nothing, and sends nothing anywhere.
+Audio is analysed in memory only and thrown away frame by frame.
+
+Run modes:
+  python speech_automute.py                normal (console log)
+  pythonw speech_automute.py               normal, hidden (autostart)
+  python speech_automute.py --dry-run      log what it *would* do; never mutes
+  python speech_automute.py --check-devices  list mics + probe the mic for a few seconds
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from classifier import FRAME_SAMPLES, SAMPLE_RATE, SpeechDetector  # noqa: E402
+from controller import AutoMuteController  # noqa: E402
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "silence_seconds": 5,
+    "input_device_contains": "",   # substring match; empty = auto (Windows default mic)
+    "mute_on_startup": False,      # companion only; Silence has its own setting too
+    "dry_run": False,
+    "overlay_enabled": True,
+    "overlay_scale": 1.0,
+    "enable_hotkeys": False,       # Silence already owns Alt+Z / Alt+Q -- see README
+    "poll_seconds": 0.5,
+}
+
+log = logging.getLogger("speech_automute")
+
+
+def load_config(path: str) -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            cfg.update(json.load(fh))
+    cfg["silence_seconds"] = max(1, min(120, int(cfg.get("silence_seconds", 5))))
+    return cfg
+
+
+def setup_logging(log_path: str) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.StreamHandler(sys.stderr),
+        ],
+        force=True,
+    )
+
+
+def acquire_singleton() -> bool:
+    """True if we are the only copy. Prevents double autostart mishaps."""
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, "SpeechAutoMuteSingleton")
+    if not handle:
+        return True  # cannot tell; let it run rather than never run
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return False
+    return True
+
+
+# ----------------------------------------------------------------------
+# Microphone capture (sounddevice / PortAudio)
+# ----------------------------------------------------------------------
+
+def list_input_devices() -> list[tuple[int, dict]]:
+    import sounddevice as sd
+
+    out = []
+    for idx, dev in enumerate(sd.query_devices()):
+        if dev.get("max_input_channels", 0) > 0:
+            out.append((idx, dict(dev)))
+    return out
+
+
+def resolve_input_candidates(cfg: dict) -> list[tuple[int, dict]]:
+    """Ordered mics to try, best first. Callers try each until one opens --
+    some listed devices (notably disconnected Bluetooth headsets)
+    cannot actually be opened."""
+    try:
+        import sounddevice as sd
+    except Exception as exc:
+        log.error("sounddevice unavailable: %s", exc)
+        return []
+    inputs = list_input_devices()
+    if not inputs:
+        return []
+
+    def hostapi_name(dev: dict) -> str:
+        try:
+            return sd.query_hostapis(dev["hostapi"])["name"]
+        except Exception:
+            return ""
+
+    ordered: list[tuple[int, dict]] = []
+    seen: set[int] = set()
+
+    def add(idx: int, dev: dict) -> None:
+        if idx not in seen:
+            seen.add(idx)
+            ordered.append((idx, dev))
+
+    wanted = (cfg.get("input_device_contains") or "").strip().lower()
+    if wanted:
+        for idx, dev in inputs:
+            if wanted in dev["name"].lower():
+                add(idx, dev)
+        if ordered:
+            return ordered
+        log.warning("no mic matching %r; falling back to auto-detect", wanted)
+
+    # 1) PortAudio's default input, when Windows has one set.
+    try:
+        default_idx = sd.default.device[0]
+    except Exception:
+        default_idx = -1
+    if isinstance(default_idx, int) and default_idx >= 0:
+        for idx, dev in inputs:
+            if idx == default_idx:
+                add(idx, dev)
+
+    # 2) WASAPI mics (the Windows-native path Silence uses too).
+    for idx, dev in inputs:
+        if hostapi_name(dev) == "Windows WASAPI":
+            add(idx, dev)
+
+    # 3) Devices that call themselves a microphone, then headsets.
+    skip = ("stereo mix", "line in", "what u hear")
+    for needle in ("microphone", "mic input", "mic", "headset"):
+        for idx, dev in inputs:
+            name = dev["name"].lower()
+            if any(s in name for s in skip):
+                continue
+            if needle in name:
+                add(idx, dev)
+
+    # 4) Anything else that can record.
+    for idx, dev in inputs:
+        add(idx, dev)
+    return ordered
+
+
+def resolve_input_device(cfg: dict) -> tuple[int | None, dict | None]:
+    """Best mic candidate (see resolve_input_candidates for the full order)."""
+    candidates = resolve_input_candidates(cfg)
+    return candidates[0] if candidates else (None, None)
+
+
+def open_stream(index: int, info: dict, chunk_q: queue.Queue):
+    """Open a mic stream at its native rate; callback queues mono chunks."""
+    import sounddevice as sd
+
+    def callback(indata, frames, _time_info, status):
+        if status:
+            log.warning("audio stream status: %s", status)
+        mono = indata.mean(axis=1).astype("float32") if indata.shape[1] > 1 else indata[:, 0]
+        try:
+            chunk_q.put_nowait((time.monotonic(), np_copy(mono)))
+        except queue.Full:
+            try:
+                chunk_q.get_nowait()  # drop oldest: staying current beats completeness
+            except queue.Empty:
+                pass
+            try:
+                chunk_q.put_nowait((time.monotonic(), np_copy(mono)))
+            except queue.Full:
+                pass
+
+    last_exc: Exception | None = None
+    for channels in (1, int(info.get("max_input_channels") or 1)):
+        try:
+            stream = sd.InputStream(
+                device=index,
+                samplerate=None,  # device default
+                channels=channels,
+                dtype="float32",
+                callback=callback,
+                blocksize=0,
+            )
+            stream.start()
+            rate = float(stream.samplerate or info.get("default_samplerate") or 44100)
+            log.info("listening on %s (%s, %.0f Hz, %d ch)", info["name"],
+                     sd.query_hostapis(info["hostapi"])["name"], rate, channels)
+            return stream, rate
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise RuntimeError(f"could not open microphone {info.get('name')!r}: {last_exc}")
+
+
+def np_copy(arr):
+    import numpy as np
+
+    return np.array(arr, dtype="float32", copy=True)
+
+
+# ----------------------------------------------------------------------
+# Optional global hotkeys (Alt+Z mute / Alt+Q unmute)
+# ----------------------------------------------------------------------
+
+def hotkey_thread(action_q: queue.Queue, stop: threading.Event) -> None:
+    """Win32 RegisterHotKey pump. Off by default: Silence owns these keys
+    with per-device targeting and its own overlay/sounds. Enable in
+    config only if you run without Silence."""
+    user32 = ctypes.windll.user32
+    MOD_ALT = 0x0001
+    WM_HOTKEY = 0x0312
+    ids = {1: ord("Z"), 2: ord("Q")}
+    ok = True
+    for hotkey_id, vk in ids.items():
+        if not user32.RegisterHotKey(None, hotkey_id, MOD_ALT, vk):
+            log.warning("could not register Alt+%s (another app has it?)", chr(vk))
+            ok = False
+    if not ok:
+        return
+    log.info("hotkeys registered: Alt+Z mute all, Alt+Q unmute all")
+    msg = ctypes.c_ulonglong()
+    while not stop.is_set():
+        # GetMessage blocks; use a short peek loop so stop stays responsive.
+        got = user32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1)
+        if got:
+            if msg.message == WM_HOTKEY:
+                action_q.put("mute" if int(msg.wParam) == 1 else "unmute")
+        else:
+            time.sleep(0.05)
+    for hotkey_id in ids:
+        user32.UnregisterHotKey(None, hotkey_id)
+
+
+# ----------------------------------------------------------------------
+# --check-devices
+# ----------------------------------------------------------------------
+
+def check_devices(cfg: dict, probe_seconds: float) -> int:
+    from audio_control import PycawMicBackend
+
+    print("== Windows active capture endpoints (what gets muted) ==")
+    backend = PycawMicBackend()
+    try:
+        devices = backend._active_captures()
+    except Exception as exc:
+        devices = []
+        print(f"  ! could not list endpoints: {exc}")
+    if not devices:
+        print("  (none active) -- Windows currently has no active/default microphone.")
+        print("  Plug in / enable a mic in Windows Settings > Sound > Input,")
+        print("  otherwise there is nothing to listen to or mute yet.")
+    for dev in devices:
+        try:
+            print(f"  {dev.FriendlyName}  muted={dev.EndpointVolume.GetMute()}")
+        except Exception as exc:
+            print(f"  {dev.FriendlyName}  (mute state unreadable: {exc})")
+
+    print("\n== Audio devices PortAudio can open ==")
+    try:
+        for idx, dev in list_input_devices():
+            print(f"  [{idx}] {dev['name']}  ({dev['default_samplerate']:.0f} Hz)")
+    except Exception as exc:
+        print(f"  ! {exc}")
+
+    candidates = resolve_input_candidates(cfg)
+    idx, info = candidates[0] if candidates else (None, None)
+    print(f"\nCompanion would listen to (trying in order):")
+    for c_idx, c_info in candidates[:4]:
+        print(f"  [{c_idx}] {c_info['name']}")
+    if info is None or probe_seconds <= 0:
+        return 0 if info else 1
+
+    print(f"Probing for {probe_seconds:.0f}s -- talk / type / click now...")
+    chunk_q: queue.Queue = queue.Queue(maxsize=400)
+    stream = rate = None
+    last_exc = None
+    for cand_idx, cand_info in candidates:
+        try:
+            stream, rate = open_stream(cand_idx, cand_info, chunk_q)
+            idx, info = cand_idx, cand_info
+            break
+        except Exception as exc:
+            last_exc = exc
+            print(f"  ! {cand_info['name']}: could not open, trying next...")
+    if stream is None:
+        print(f"  ! no microphone could be opened: {last_exc}")
+        return 1
+    print(f"  opened: {info['name']} at {rate:.0f} Hz")
+    try:
+        import numpy as np
+
+        from audio_control import LinearResampler
+
+        resampler = LinearResampler(rate)
+        detector = SpeechDetector()
+        detector.reset(time.monotonic())
+        buf = []
+        buffered = 0
+        end = time.monotonic() + probe_seconds
+        peak = 0.0
+        while time.monotonic() < end:
+            try:
+                ts, chunk = chunk_q.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            peak = max(peak, float(np.max(np.abs(chunk))) if chunk.size else 0.0)
+            buf.append(resampler.process(chunk))
+            buffered += sum(b.size for b in buf[-1:])
+            data = np.concatenate(buf) if len(buf) > 1 else buf[0]
+            buf = []
+            while data.size >= FRAME_SAMPLES:
+                verdict = detector.process_frame(data[:FRAME_SAMPLES], ts)
+                data = data[FRAME_SAMPLES:]
+                if verdict.voiced:
+                    print(f"  speech! rms={verdict.rms_db:.1f}dB "
+                          f"periodicity={verdict.autocorr:.2f} hf={verdict.hf_ratio:.2f}")
+            if data.size:
+                buf.append(data)
+        print(f"  peak level {peak:.3f} ({20 * __import__('math').log10(peak + 1e-12):.1f} dBFS), "
+              f"voiced frames {detector.voiced_frames}, confirmed {detector.confirmed_frames}")
+        if detector.confirmed_frames:
+            print("  -> speech recognised. Good: talking keeps the countdown reset,")
+            print("     and keyboard noise alone will not.")
+        elif peak > 0.01:
+            print("  -> sound arrives but no confirmed speech: try talking louder/")
+            print("     closer, or check this is the right mic (not Stereo Mix).")
+        else:
+            print("  -> near silence: check the mic is enabled/not muted in Windows,")
+            print("     or pick another device with input_device_contains in config.json.")
+        return 0
+    finally:
+        stream.stop()
+        stream.close()
+
+
+# ----------------------------------------------------------------------
+# Main loop
+# ----------------------------------------------------------------------
+
+def run(cfg: dict, dry_run: bool) -> int:
+    import numpy as np
+
+    from audio_control import DryRunBackend, LinearResampler, PycawMicBackend
+
+    backend = PycawMicBackend()
+    if dry_run:
+        backend = DryRunBackend(backend)
+        log.warning("DRY RUN: nothing will actually be muted")
+
+    detector = SpeechDetector()
+    controller = AutoMuteController(
+        backend=backend,
+        detector=detector,
+        silence_seconds=cfg["silence_seconds"],
+        enabled=bool(cfg.get("enabled", True)),
+    )
+
+    stop = threading.Event()
+    action_q: queue.Queue = queue.Queue()
+
+    # Corner icon runs as its OWN process (python.exe + CREATE_NO_WINDOW).
+    # A Tk thread inside this background process created its window but
+    # never painted it (verified live: window existed, pixels never
+    # arrived, while the same code as a separate process worked).
+    # The companion writes status to a small JSON file every poll;
+    # the overlay process reads it and requests quit via a file.
+    overlay_proc = None
+    overlay_state_file = os.path.join(HERE, ".overlay-state.json")
+    overlay_quit_file = os.path.join(HERE, ".overlay-quit.request")
+    if cfg.get("overlay_enabled", True):
+        import subprocess
+
+        try:
+            os.remove(overlay_quit_file)
+        except OSError:
+            pass
+        try:
+            overlay_proc = subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "overlay.py"),
+                 "--state-file", overlay_state_file,
+                 "--quit-file", overlay_quit_file,
+                 "--scale", str(float(cfg.get("overlay_scale", 1.0)))],
+                cwd=HERE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+            )
+            log.info("status icon process started (PID %s)", overlay_proc.pid)
+        except Exception as exc:
+            log.warning("could not start status icon: %s", exc)
+            overlay_proc = None
+
+    def write_overlay_state(now: float) -> None:
+        if overlay_proc is None:
+            return
+        if controller.is_muted is None:
+            state = "unknown"
+        elif controller.is_muted:
+            state = "muted"
+        else:
+            state = "live"
+        payload = json.dumps({
+            "state": state,
+            "countdown": controller.seconds_to_mute(now),
+        })
+        try:
+            tmp = overlay_state_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp, overlay_state_file)
+        except OSError:
+            pass
+
+    if cfg.get("enable_hotkeys"):
+        threading.Thread(
+            target=hotkey_thread, args=(action_q, stop), daemon=True, name="hotkeys"
+        ).start()
+
+    if cfg.get("mute_on_startup") and not dry_run:
+        n = controller.force_mute()
+        log.info("muted on startup (%d mic(s))" if n else "mute-on-startup: no active mic yet", n)
+
+    chunk_q: queue.Queue = queue.Queue(maxsize=400)
+    stream = None
+    resampler = None
+    frame_parts: list = []
+    frame_buffered = 0
+    last_poll = 0.0
+    last_stream_try = 0.0
+    current_device_key = None
+
+    log.info("started: auto-mute after %.0fs without speech (enabled=%s, dry_run=%s)",
+             cfg["silence_seconds"], controller.enabled, dry_run)
+    try:
+        while not stop.is_set():
+            now = time.monotonic()
+
+            # Companion hotkeys (only if enabled in config).
+            while True:
+                try:
+                    action = action_q.get_nowait()
+                except queue.Empty:
+                    break
+                if action == "mute":
+                    log.info("hotkey Alt+Z: muting all microphones")
+                    controller.force_mute()
+                elif action == "unmute":
+                    log.info("hotkey Alt+Q: unmuting all microphones")
+                    controller.force_unmute(now)
+
+            # Poll Windows mute state (catches Silence hotkeys etc.).
+            if now - last_poll >= float(cfg.get("poll_seconds", 0.5)):
+                last_poll = now
+                transition = controller.observe_mute_state(now)
+                if transition == "external_unmute":
+                    log.info("mic live again -- countdown restarted")
+                elif transition == "external_mute":
+                    log.info("mic muted (Silence/hotkey/Windows)")
+                if controller.tick(now) == "auto_muted":
+                    log.info("no speech for %.0fs -- muted all microphones", cfg["silence_seconds"])
+                write_overlay_state(now)
+                if overlay_proc is not None and os.path.exists(overlay_quit_file):
+                    log.info("quit requested from the status icon")
+                    stop.set()
+
+            # (Re)open the mic stream when Windows has an active mic.
+            if stream is None and backend.active_capture_count() > 0 \
+                    and now - last_stream_try >= 2.0:
+                last_stream_try = now
+                for idx, info in resolve_input_candidates(cfg):
+                    try:
+                        stream, rate = open_stream(idx, info, chunk_q)
+                        resampler = LinearResampler(rate)
+                        current_device_key = (idx, info["name"], rate)
+                        detector.reset(now)
+                        frame_parts, frame_buffered = [], 0
+                        break
+                    except Exception as exc:
+                        log.warning("mic %r not openable yet (%s); trying next",
+                                    info.get("name"), exc)
+                        stream = None
+
+            # Drain audio and classify.
+            if stream is not None:
+                got_any = False
+                while True:
+                    try:
+                        ts, chunk = chunk_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    got_any = True
+                    frame_parts.append(resampler.process(chunk))
+                    frame_buffered += frame_parts[-1].size
+                    while frame_buffered >= FRAME_SAMPLES:
+                        data = np.concatenate(frame_parts) if len(frame_parts) > 1 else frame_parts[0]
+                        frame = data[:FRAME_SAMPLES]
+                        rest = data[FRAME_SAMPLES:]
+                        frame_parts = [rest] if rest.size else []
+                        frame_buffered = int(rest.size)
+                        if controller.feed_frame(frame, ts):
+                            controller.detector.last_speech_at = ts
+                if not got_any:
+                    time.sleep(0.05)
+            else:
+                time.sleep(0.2)
+    except KeyboardInterrupt:
+        log.info("stopping (Ctrl+C)")
+    finally:
+        stop.set()
+        if stream is not None:
+            try:
+                stream.stop(); stream.close()
+            except Exception:
+                pass
+        if overlay_proc is not None:
+            try:
+                overlay_proc.terminate()
+            except Exception:
+                pass
+        for stale in (overlay_quit_file, overlay_state_file):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Speech-based auto-mute companion for Silence")
+    parser.add_argument("--config", default=os.path.join(HERE, "config.json"))
+    parser.add_argument("--dry-run", action="store_true", help="never actually mute; log intent")
+    parser.add_argument("--check-devices", action="store_true", help="list mics and probe one")
+    parser.add_argument("--probe-seconds", type=float, default=3.0)
+    parser.add_argument("--no-overlay", action="store_true")
+    args = parser.parse_args(argv)
+
+    cfg = load_config(args.config)
+    log_path = os.path.join(HERE, "speech_automute.log")
+    setup_logging(log_path)
+
+    if args.check_devices:
+        return check_devices(cfg, args.probe_seconds)
+
+    if not acquire_singleton():
+        log.error("another copy is already running; exiting")
+        return 2
+    if args.no_overlay:
+        cfg["overlay_enabled"] = False
+    dry_run = bool(args.dry_run or cfg.get("dry_run"))
+    return run(cfg, dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

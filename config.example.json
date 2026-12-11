@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "silence_seconds": 5,
+  "input_device_contains": "",
+  "mute_on_startup": false,
+  "dry_run": false,
+  "overlay_enabled": true,
+  "overlay_scale": 1.0,
+  "enable_hotkeys": false,
+  "poll_seconds": 0.5
+}
