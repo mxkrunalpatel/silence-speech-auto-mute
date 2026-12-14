@@ -54,6 +54,7 @@ DEFAULT_CONFIG = {
     "enable_hotkeys": False,       # Silence already owns Alt+Z / Alt+Q -- see README
     "push_to_talk_key": "left_alt",  # hold to talk; "" disables. left_alt/right_alt/left_ctrl/...
     "voice_commands": True,        # say the wake word while live to stay live
+    "voice_debug": False,          # log everything the recognizer hears
     "wake_word": "delta",
     "voice_model_path": "",        # empty = ./vosk-model-small-en-us-0.15 (auto-downloaded once)
     "poll_seconds": 0.5,
@@ -243,17 +244,25 @@ def hotkey_thread(action_q: queue.Queue, stop: threading.Event) -> None:
     without that read-back check)."""
     user32 = ctypes.windll.user32
     MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
     WM_HOTKEY = 0x0312
     PM_REMOVE = 1
-    ids = {1: ord("Z"), 2: ord("Q")}
+    # (id, modifiers, vk, action, label)
+    bindings = [
+        (1, MOD_ALT, ord("Z"), "mute", "Alt+Z"),
+        (2, MOD_ALT, ord("Q"), "unmute", "Alt+Q"),
+        (3, MOD_ALT | MOD_CONTROL, 0x26, "sec_up", "Ctrl+Alt+Up"),
+        (4, MOD_ALT | MOD_CONTROL, 0x28, "sec_down", "Ctrl+Alt+Down"),
+    ]
     ok = True
-    for hotkey_id, vk in ids.items():
-        if not user32.RegisterHotKey(None, hotkey_id, MOD_ALT, vk):
-            log.warning("could not register Alt+%s (another app has it?)", chr(vk))
+    for hotkey_id, modifiers, vk, _action, label in bindings:
+        if not user32.RegisterHotKey(None, hotkey_id, modifiers, vk):
+            log.warning("could not register %s (another app has it?)", label)
             ok = False
     if not ok:
         return
-    log.info("hotkeys registered: Alt+Z mute all, Alt+Q unmute all")
+    log.info("hotkeys registered: Alt+Z mute all, Alt+Q unmute all, "
+             "Ctrl+Alt+Up/Down adjust delay")
 
     class MSG(ctypes.Structure):
         _fields_ = [
@@ -274,10 +283,13 @@ def hotkey_thread(action_q: queue.Queue, stop: threading.Event) -> None:
         )
         if got:
             if msg.message == WM_HOTKEY:
-                action_q.put("mute" if int(msg.wParam) == 1 else "unmute")
+                action_by_id = {hid: act for hid, _m, _v, act, _l in bindings}
+                action_name = action_by_id.get(int(msg.wParam))
+                if action_name:
+                    action_q.put(action_name)
         else:
             time.sleep(0.05)
-    for hotkey_id in ids:
+    for hotkey_id, _m, _v, _a, _l in bindings:
         user32.UnregisterHotKey(None, hotkey_id)
 
 
@@ -581,7 +593,8 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
         )
         threading.Thread(
             target=voice_thread,
-            args=(voice_q, action_q, stop, wake_word_holder, model_dir),
+            args=(voice_q, action_q, stop, wake_word_holder, model_dir,
+                  bool(cfg.get("voice_debug"))),
             daemon=True,
             name="voice-commands",
         ).start()
@@ -647,6 +660,13 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
                     log.info("hotkey Alt+Q: unmuting all microphones")
                     ptt.hotkey_unmute()
                     controller.force_unmute(now)
+                elif action in ("sec_up", "sec_down"):
+                    delta = 1 if action == "sec_up" else -1
+                    new_seconds = max(1, min(120, int(controller.silence_seconds) + delta))
+                    controller.silence_seconds = float(new_seconds)
+                    cfg["silence_seconds"] = new_seconds
+                    persist_config("silence_seconds", new_seconds)
+                    log.info("auto-mute delay set to %ss (hotkey)", new_seconds)
                 elif action == "voice_wake":
                     controller.detector.reset(now)
                     log.info("voice command %r heard -- staying live (timer reset)",

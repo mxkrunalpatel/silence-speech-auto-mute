@@ -33,6 +33,9 @@ Last updated: 2026-12-11 (evening session)
   state (Windows sends silence) — Alt+Q / hold-Alt remain the
   unmute path. Verified with recorded speech through the real
   recognizer thread (wake + mute events) and live request switching.
+  Recognition is grammar-constrained to "<word>"/"<word> mute"
+  (free-form small model missed the user's real voice). Quick delay
+  adjust: mouse wheel on icon (±1s, Shift ±5s) and Ctrl+Alt+↑/↓.
 - **Auto-start on PC:** `install.ps1` created scheduled task
   `SpeechAutoMute` (at logon, hidden `pythonw`) and started it.
   Silence itself was already set to launch on startup.
