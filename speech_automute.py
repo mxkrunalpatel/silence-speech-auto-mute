@@ -231,12 +231,16 @@ def np_copy(arr):
 # ----------------------------------------------------------------------
 
 def hotkey_thread(action_q: queue.Queue, stop: threading.Event) -> None:
-    """Win32 RegisterHotKey pump. Off by default: Silence owns these keys
-    with per-device targeting and its own overlay/sounds. Enable in
-    config only if you run without Silence."""
+    """Win32 RegisterHotKey pump (Alt+Z mute all, Alt+Q unmute all).
+
+    Enabled in config when Silence's own hotkeys are paused/disabled
+    (Silence's mute verification falsely fails on Bluetooth
+    hands-free endpoints such as AirPods; this path sets the mute
+    without that read-back check)."""
     user32 = ctypes.windll.user32
     MOD_ALT = 0x0001
     WM_HOTKEY = 0x0312
+    PM_REMOVE = 1
     ids = {1: ord("Z"), 2: ord("Q")}
     ok = True
     for hotkey_id, vk in ids.items():
@@ -246,10 +250,24 @@ def hotkey_thread(action_q: queue.Queue, stop: threading.Event) -> None:
     if not ok:
         return
     log.info("hotkeys registered: Alt+Z mute all, Alt+Q unmute all")
-    msg = ctypes.c_ulonglong()
+
+    class MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", ctypes.c_void_p),
+            ("message", ctypes.c_uint),
+            ("wParam", ctypes.c_size_t),
+            ("lParam", ctypes.c_size_t),
+            ("time", ctypes.c_ulong),
+            ("pt_x", ctypes.c_long),
+            ("pt_y", ctypes.c_long),
+        ]
+
+    msg = MSG()
     while not stop.is_set():
         # GetMessage blocks; use a short peek loop so stop stays responsive.
-        got = user32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1)
+        got = user32.PeekMessageW(
+            ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE
+        )
         if got:
             if msg.message == WM_HOTKEY:
                 action_q.put("mute" if int(msg.wParam) == 1 else "unmute")
