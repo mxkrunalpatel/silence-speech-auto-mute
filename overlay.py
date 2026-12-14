@@ -40,13 +40,15 @@ class StatusOverlay:
     """
 
     def __init__(self, get_status, scale: float = 1.0, on_hide=None, on_quit=None,
-                 on_seconds_request=None, on_wake_word_request=None):
+                 on_seconds_request=None, on_wake_word_request=None,
+                 on_toggle_request=None):
         self._get_status = get_status
         self._scale = float(scale)
         self._on_hide = on_hide
         self._on_quit = on_quit
         self._on_seconds_request = on_seconds_request
         self._on_wake_word_request = on_wake_word_request
+        self._on_toggle_request = on_toggle_request
         self._thread: threading.Thread | None = None
         self._quit_requested = threading.Event()
         self._root = None
@@ -114,13 +116,41 @@ class StatusOverlay:
         # Dragging sets this to None: the user owns the position then.
         anchor = ["top-right"]
 
+        def primary_rect() -> tuple[int, int, int, int]:
+            # Tk's screenwidth/height span the whole virtual desktop,
+            # which put the icon on a secondary monitor (mostly
+            # off-screen) when one sits above/right of the primary.
+            try:
+                import ctypes
+
+                user32 = ctypes.windll.user32
+
+                class RECT(ctypes.Structure):
+                    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", RECT),
+                                ("rcWork", RECT), ("dwFlags", ctypes.c_ulong)]
+
+                user32.MonitorFromWindow.restype = ctypes.c_void_p
+                hmon = user32.MonitorFromWindow(root.winfo_id(), 1)  # MONITOR_DEFAULTTOPRIMARY
+                info = MONITORINFO()
+                info.cbSize = ctypes.sizeof(info)
+                if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                    r = info.rcMonitor
+                    return r.left, r.top, r.right, r.bottom
+            except Exception:
+                pass
+            return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
         def place(corner: str) -> None:
             anchor[0] = corner
             w, h = window_size()
-            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            left, top, right, bottom = primary_rect()
             margin = 12
-            x = margin if "left" in corner else sw - w - margin
-            y = margin if "top" in corner else sh - h - margin
+            x = left + margin if "left" in corner else right - w - margin
+            y = top + margin if "top" in corner else bottom - h - margin
             root.geometry(f"{w}x{h}+{x}+{y}")
 
         def set_click_through(on: bool) -> None:
@@ -223,6 +253,23 @@ class StatusOverlay:
         )
         menu.add_command(label="Click-through: toggle",
                          command=lambda: set_click_through(not click_through[0]))
+
+        last_toggle_request = [0.0]
+
+        def request_toggle() -> None:
+            # Tk delivers clicks on the label via both the label and
+            # toplevel bindtags, so one physical double-click can
+            # fire twice microseconds apart. Debounce: one physical
+            # double-click must toggle exactly once.
+            now = time.monotonic()
+            if now - last_toggle_request[0] < 0.4:
+                return
+            last_toggle_request[0] = now
+            if self._on_toggle_request is not None:
+                self._on_toggle_request()
+
+        menu.add_command(label="Toggle mute (or double-click icon)",
+                         command=request_toggle)
         menu.add_separator()
         menu.add_command(label="Hide icon (app keeps running)", command=do_hide)
         menu.add_command(label="Quit Speech Auto-Mute", command=do_quit)
@@ -240,12 +287,37 @@ class StatusOverlay:
             y = root.winfo_rooty() + event.y - drag_offset[1]
             root.geometry(f"+{x}+{y}")
 
+        # Single right-click opens the menu (after a short delay so a
+        # second right-click can mean "toggle" instead of the menu).
+        last_right_click = [0.0]
+        pending_menu = [None]
+        menu_pos = [(0, 0)]
+
+        def show_menu() -> None:
+            pending_menu[0] = None
+            try:
+                menu.tk_popup(menu_pos[0][0], menu_pos[0][1])
+            finally:
+                menu.grab_release()
+
         def on_button3(event):
-            if not click_through[0]:
-                try:
-                    menu.tk_popup(event.x_root, event.y_root)
-                finally:
-                    menu.grab_release()
+            if click_through[0]:
+                return
+            now = time.monotonic()
+            if now - last_right_click[0] < 0.03:
+                return  # duplicate delivery (label + toplevel bindtags)
+            if now - last_right_click[0] < 0.45:
+                if pending_menu[0] is not None:
+                    root.after_cancel(pending_menu[0])
+                    pending_menu[0] = None
+                last_right_click[0] = 0.0
+                request_toggle()
+                return
+            last_right_click[0] = now
+            menu_pos[0] = (event.x_root, event.y_root)
+            pending_menu[0] = root.after(400, show_menu)
+
+        last_wheel = [0.0]
 
         def on_wheel(event):
             # Mouse wheel on the icon = quick delay adjust:
@@ -253,6 +325,10 @@ class StatusOverlay:
             # Icon size still lives in the Size menu.
             if click_through[0]:
                 return
+            now = time.monotonic()
+            if now - last_wheel[0] < 0.05:
+                return  # duplicate delivery (label + toplevel bindtags)
+            last_wheel[0] = now
             by = 5 if event.state & 0x0001 else 1
             delta = by if event.delta > 0 else -by
             request_seconds(max(1, min(120, int(current_seconds[0]) + delta)))
@@ -262,6 +338,8 @@ class StatusOverlay:
             widget.bind("<B1-Motion>", on_motion)
             widget.bind("<Button-3>", on_button3)
             widget.bind("<MouseWheel>", on_wheel)
+            widget.bind("<Double-Button-1>",
+                        lambda e: None if click_through[0] else request_toggle())
 
         last_shown = [None]
 
@@ -389,9 +467,25 @@ def file_demo(state_file: str, quit_file: str | None, scale: float = 1.0) -> Non
         except Exception:
             pass
 
+    def on_toggle_request():
+        import json
+        import os
+
+        request_file = os.path.join(
+            os.path.dirname(os.path.abspath(state_file)), ".mic-toggle-request.json"
+        )
+        try:
+            tmp = request_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"toggle": True}, fh)
+            os.replace(tmp, request_file)
+        except Exception:
+            pass
+
     ov = StatusOverlay(read_status, scale=scale, on_quit=on_quit,
                        on_seconds_request=on_seconds_request,
-                       on_wake_word_request=on_wake_word_request)
+                       on_wake_word_request=on_wake_word_request,
+                       on_toggle_request=on_toggle_request)
     ov.start()
     try:
         while True:

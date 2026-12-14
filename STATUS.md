@@ -36,6 +36,10 @@ Last updated: 2026-12-11 (evening session)
   Recognition is grammar-constrained to "<word>"/"<word> mute"
   (free-form small model missed the user's real voice). Quick delay
   adjust: mouse wheel on icon (±1s, Shift ±5s) and Ctrl+Alt+↑/↓.
+  Double-click icon (left or right) toggles mute; single right-click
+  menu delayed 400ms so double-right-click can cancel it. Overlay
+  anchored to the primary monitor (virtual-desktop coords had put
+  it on a secondary monitor, mostly off-screen).
 - **Auto-start on PC:** `install.ps1` created scheduled task
   `SpeechAutoMute` (at logon, hidden `pythonw`) and started it.
   Silence itself was already set to launch on startup.

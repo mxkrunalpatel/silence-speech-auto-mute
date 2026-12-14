@@ -531,10 +531,12 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
     overlay_quit_file = os.path.join(HERE, ".overlay-quit.request")
     seconds_request_file = os.path.join(HERE, ".seconds-request.json")
     wakeword_request_file = os.path.join(HERE, ".wakeword-request.json")
+    toggle_request_file = os.path.join(HERE, ".mic-toggle-request.json")
     if cfg.get("overlay_enabled", True):
         import subprocess
 
-        for stale in (overlay_quit_file, seconds_request_file, wakeword_request_file):
+        for stale in (overlay_quit_file, seconds_request_file, wakeword_request_file,
+                      toggle_request_file):
             try:
                 os.remove(stale)
             except OSError:
@@ -646,6 +648,21 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
     try:
         while not stop.is_set():
             now = time.monotonic()
+
+            # Double-click on the corner icon toggles the mic.
+            if os.path.exists(toggle_request_file):
+                try:
+                    os.remove(toggle_request_file)
+                except OSError:
+                    pass
+                if controller.is_muted is None:
+                    log.info("icon double-click: no active microphone to toggle")
+                elif controller.is_muted:
+                    log.info("icon double-click: unmuting all microphones")
+                    controller.force_unmute(now)
+                else:
+                    log.info("icon double-click: muting all microphones")
+                    controller.force_mute()
 
             # Hotkeys / push-to-talk events.
             while True:
@@ -816,7 +833,7 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
             except Exception:
                 pass
         for stale in (overlay_quit_file, overlay_state_file, seconds_request_file,
-                      wakeword_request_file):
+                      wakeword_request_file, toggle_request_file):
             try:
                 os.remove(stale)
             except OSError:
