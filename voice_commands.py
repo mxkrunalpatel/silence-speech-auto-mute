@@ -75,12 +75,26 @@ def ensure_model(model_dir: str) -> bool:
         return False
 
 
+def _grammar_recognizer(KaldiRecognizer, model, wake_word: str):
+    """Recognizer biased to just our phrases (+ unknown).
+
+    Free-form decoding often misses a single wake word in noise;
+    constraining the grammar to "<word>" / "<word> mute" makes the
+    small model listen specifically for them.
+    """
+    import json
+
+    grammar = json.dumps([f"{wake_word} mute", wake_word, "[unk]"])
+    return KaldiRecognizer(model, 16000, grammar)
+
+
 def voice_thread(
     chunk_q: "queue.Queue",
     action_q: "queue.Queue",
     stop: threading.Event,
     wake_word_holder: list,
     model_dir: str = DEFAULT_MODEL_DIR,
+    debug: bool = False,
 ) -> None:
     """Feed 16 kHz mono chunks to Vosk; post wake/mute events."""
     try:
@@ -93,7 +107,8 @@ def voice_thread(
     try:
         SetLogLevel(-1)
         model = Model(model_dir)
-        recognizer = KaldiRecognizer(model, 16000)
+        grammar_word = wake_word_holder[0]
+        recognizer = _grammar_recognizer(KaldiRecognizer, model, grammar_word)
     except Exception as exc:
         log.warning("could not start speech recognizer (%s); voice commands disabled", exc)
         return
@@ -104,11 +119,19 @@ def voice_thread(
     import numpy as np
 
     last_posted: dict[str, float] = {}
+    last_debug_text = ""
     while not stop.is_set():
         try:
             _ts, samples = chunk_q.get(timeout=0.25)
         except queue.Empty:
             continue
+        if wake_word_holder[0] != grammar_word:
+            grammar_word = wake_word_holder[0]
+            try:
+                recognizer = _grammar_recognizer(KaldiRecognizer, model, grammar_word)
+            except Exception as exc:
+                log.warning("could not rebuild recognizer for %r (%s)", grammar_word, exc)
+                return
         pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
         if not pcm:
             continue
@@ -119,6 +142,9 @@ def voice_thread(
             else:
                 text = json.loads(recognizer.PartialResult()).get("partial", "")
             if text:
+                if debug and text != last_debug_text:
+                    last_debug_text = text
+                    log.info("voice heard: %r", text)
                 action = voice_command_action(text, wake_word_holder[0])
         except Exception as exc:
             log.warning("speech recognizer error (%s); voice commands stopping", exc)

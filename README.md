@@ -41,6 +41,7 @@ The same detector logic is also being added to Silence itself
 | `Alt+Q` | Unmute all microphones | Silence (Settings → Hotkeys → "Unmute microphone", target *All microphones*) |
 | `Ctrl+Alt+M` | Toggle | Silence default (if configured) |
 | **hold `Left Alt`** | **Push-to-talk: mic live while held, muted on release** | Companion (`push_to_talk_key` in config; change the key or set `""` to disable) |
+| `Ctrl+Alt+↑` / `↓` | Delay +1s / −1s (saved instantly) | Companion hotkeys (with `enable_hotkeys`) |
 
 Push-to-talk notes: the key is never swallowed, so shortcuts like
 Alt+Tab still work — if you press another key while holding it, the
@@ -72,6 +73,8 @@ A small always-on-top icon shows the state at a glance:
 Right-click it for the menu: **Auto-mute after silence** lets you
 pick a preset (3–60s) or **Custom seconds…** to type any value
 1–120 — it applies immediately and is saved to `config.json`.
+Quickest ways to change it: **mouse-wheel on the icon** (up =
+longer, down = shorter, Shift = ±5s) or **Ctrl+Alt+↑ / ↓** (±1s).
 The same menu changes size (Small/Medium/Large, or mouse-wheel),
 corner position, opacity, and click-through. Drag it anywhere with
 the left mouse button. Hide it from the same menu (the app keeps

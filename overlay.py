@@ -9,9 +9,9 @@ second, inside a box that never moves or resizes.
   red    "MIC MUTED"     -- all microphones muted
   grey   "NO MIC"        -- no active microphone found
 
-Right-click for size (Small/Medium/Large, or mouse wheel), corner
-position, opacity, click-through, or hide. Drag with the left
-mouse button.
+Right-click for size (Small/Medium/Large), corner position,
+opacity, click-through, or hide. Drag with the left mouse button.
+Mouse wheel on the icon adjusts the delay (±1s, Shift = ±5s).
 
 Silence itself also has an overlay (Settings -> Overlay) with a
 pulsing halo animation; on the test PC that overlay is disabled
@@ -248,11 +248,14 @@ class StatusOverlay:
                     menu.grab_release()
 
         def on_wheel(event):
+            # Mouse wheel on the icon = quick delay adjust:
+            # scroll up longer, down shorter (Shift = ±5s).
+            # Icon size still lives in the Size menu.
             if click_through[0]:
                 return
-            step = 0.15 if event.delta > 0 else -0.15
-            scale[0] = min(2.0, max(0.5, scale[0] + step))
-            apply_scale()
+            by = 5 if event.state & 0x0001 else 1
+            delta = by if event.delta > 0 else -by
+            request_seconds(max(1, min(120, int(current_seconds[0]) + delta)))
 
         for widget in (root, label):
             widget.bind("<Button-1>", on_button1)
