@@ -5,5 +5,9 @@ config.json
 .overlay-state.json
 .overlay-state.json.tmp
 .overlay-quit.request
+.seconds-request.json
+.wakeword-request.json
 overlay-*.png
+vosk-model-small-en-us-0.15/
+vosk-model-small-en-us-0.15.zip
 silence-config-backup/

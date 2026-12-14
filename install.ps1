@@ -10,7 +10,7 @@ $pythonw = Join-Path (Split-Path $python) "pythonw.exe"
 if (-not (Test-Path $pythonw)) { $pythonw = $python }
 
 # 2) Dependencies, if anything is missing
-$missingCheck = & $python -c "import numpy, sounddevice, pycaw, comtypes; print('ok')" 2>$null
+$missingCheck = & $python -c "import numpy, sounddevice, pycaw, comtypes, vosk; print('ok')" 2>$null
 if ($missingCheck -ne "ok") {
     Write-Host "Installing Python packages (numpy, sounddevice, pycaw, comtypes)..."
     & $python -m pip install -r (Join-Path $Dir "requirements.txt")

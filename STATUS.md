@@ -26,6 +26,13 @@ Last updated: 2026-12-11 (evening session)
   **Icon menu seconds:** right-click icon → Auto-mute after silence
   → presets or Custom… typed seconds (1–120), applied immediately
   and persisted to config.json. Both verified live on Yealink/AirPods.
+  **Voice commands (while live only):** say the wake word (default
+  "delta", changeable via icon menu → Wake word…) to reset the
+  timer; "<word> mute" mutes by voice. Offline Vosk small model
+  (auto-downloaded once, ~40 MB). Cannot wake from endpoint-muted
+  state (Windows sends silence) — Alt+Q / hold-Alt remain the
+  unmute path. Verified with recorded speech through the real
+  recognizer thread (wake + mute events) and live request switching.
 - **Auto-start on PC:** `install.ps1` created scheduled task
   `SpeechAutoMute` (at logon, hidden `pythonw`) and started it.
   Silence itself was already set to launch on startup.
