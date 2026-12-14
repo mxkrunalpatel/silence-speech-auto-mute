@@ -11,7 +11,8 @@ second, inside a box that never moves or resizes.
 
 Right-click for size (Small/Medium/Large), corner position,
 opacity, click-through, or hide. Drag with the left mouse button.
-Mouse wheel on the icon adjusts the delay (±1s, Shift = ±5s).
+Mouse wheel on the icon adjusts the delay (±5s per notch,
+Shift = fine ±1s).
 
 Silence itself also has an overlay (Settings -> Overlay) with a
 pulsing halo animation; on the test PC that overlay is disabled
@@ -321,7 +322,7 @@ class StatusOverlay:
 
         def on_wheel(event):
             # Mouse wheel on the icon = quick delay adjust:
-            # scroll up longer, down shorter (Shift = ±5s).
+            # one notch = ±5s; Shift+wheel = fine ±1s.
             # Icon size still lives in the Size menu.
             if click_through[0]:
                 return
@@ -329,9 +330,11 @@ class StatusOverlay:
             if now - last_wheel[0] < 0.05:
                 return  # duplicate delivery (label + toplevel bindtags)
             last_wheel[0] = now
-            by = 5 if event.state & 0x0001 else 1
+            by = 1 if event.state & 0x0001 else 5
             delta = by if event.delta > 0 else -by
-            request_seconds(max(1, min(120, int(current_seconds[0]) + delta)))
+            new_value = max(1, min(120, int(current_seconds[0]) + delta))
+            current_seconds[0] = new_value  # optimistic: rapid notches stack
+            request_seconds(new_value)
 
         for widget in (root, label):
             widget.bind("<Button-1>", on_button1)
