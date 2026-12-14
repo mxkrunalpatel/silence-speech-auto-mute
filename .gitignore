@@ -6,3 +6,4 @@ config.json
 .overlay-state.json.tmp
 .overlay-quit.request
 overlay-*.png
+silence-config-backup/
