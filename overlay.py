@@ -1,22 +1,20 @@
 """Always-on-top corner mic-status icon for Speech Auto-Mute.
 
-A tiny borderless window that floats above everything (including
-games, subject to the app granting topmost) showing:
+Deliberately boring: a fixed-size, completely static label -- no
+animation, no pulsing, no countdown text to redraw. (Animated
+overlays are hard to read at a glance; this one just sits there.)
 
-  green  "MIC LIVE"      -- microphones are open; shows the
-                            auto-mute countdown while it runs
+  green  "MIC LIVE"      -- microphones are open
   red    "MIC MUTED"     -- all microphones muted
   grey   "NO MIC"        -- no active microphone found
 
-Adjust it by right-clicking: Small/Medium/Large, corner position,
-opacity, click-through on/off, or hide it entirely. Drag it with the
-left mouse button to put it wherever you like (position is kept
-while the app runs). Mouse wheel also resizes it.
+The window changes only when the state itself changes. Right-click
+for size (Small/Medium/Large, or mouse wheel), corner position,
+opacity, click-through, or hide. Drag with the left mouse button.
 
-Silence itself already has a similar overlay (Settings -> Overlay);
-this one belongs to the companion so the companion is useful even
-on its own. Turn off whichever you do not want -- never both at once
-unless you enjoy duplicate icons.
+Silence itself also has an overlay (Settings -> Overlay) with a
+pulsing halo animation; on the test PC that overlay is disabled
+and this static one is the single indicator. Use one, not both.
 """
 
 from __future__ import annotations
@@ -87,18 +85,26 @@ class StatusOverlay:
         hidden = [False]
 
         label = tk.Label(
-            root, text="…", font=("Segoe UI", 11, "bold"),
-            fg="#ffffff", bg="#111111", padx=10, pady=6,
+            root, text="…", font=("Segoe UI", 13, "bold"),
+            fg="#ffffff", bg="#111111",
         )
-        label.pack()
+        label.pack(fill="both", expand=True)
+
+        def window_size() -> tuple[int, int]:
+            s = scale[0]
+            return int(round(215 * s)), int(round(50 * s))
 
         def apply_scale() -> None:
             s = scale[0]
-            label.config(font=("Segoe UI", max(8, int(round(11 * s))), "bold"),
-                         padx=int(round(10 * s)), pady=int(round(6 * s)))
+            label.config(font=("Segoe UI", max(9, int(round(13 * s))), "bold"))
+            w, h = window_size()
+            root.minsize(w, h)
+            root.maxsize(w, h)
             root.update_idletasks()
             if anchor[0]:
                 place(anchor[0])
+            else:
+                root.geometry(f"{w}x{h}+{root.winfo_rootx()}+{root.winfo_rooty()}")
 
         # Corner the window is anchored to ("top-right" initially).
         # Dragging sets this to None: the user owns the position then.
@@ -106,13 +112,12 @@ class StatusOverlay:
 
         def place(corner: str) -> None:
             anchor[0] = corner
-            root.update_idletasks()
+            w, h = window_size()
             sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-            w, h = root.winfo_width(), root.winfo_height()
             margin = 12
             x = margin if "left" in corner else sw - w - margin
             y = margin if "top" in corner else sh - h - margin
-            root.geometry(f"+{x}+{y}")
+            root.geometry(f"{w}x{h}+{x}+{y}")
 
         def set_click_through(on: bool) -> None:
             click_through[0] = on
@@ -206,10 +211,12 @@ class StatusOverlay:
             widget.bind("<Button-3>", on_button3)
             widget.bind("<MouseWheel>", on_wheel)
 
-        last_text = [None]
-        last_colors = [None]
+        last_state = [None]
 
         def refresh() -> None:
+            # Static by design: repaint only when the state itself
+            # changes. No countdown text, no per-tick relayout -- the
+            # window must never appear to pulse, jump, or flicker.
             if self._quit_requested.is_set() or hidden[0]:
                 return
             try:
@@ -217,29 +224,17 @@ class StatusOverlay:
             except Exception:
                 status = {}
             state = status.get("state", "unknown")
-            countdown = status.get("countdown")
-            if state == "live":
-                bg, fg = "#14532d", "#bbf7d0"
-                text = "● MIC LIVE"
-                if countdown is not None:
-                    text += f"  ·  mute in {countdown:.0f}s"
-            elif state == "muted":
-                bg, fg, text = "#7f1d1d", "#fecaca", "● MIC MUTED"
-            else:
-                bg, fg, text = "#27272a", "#d4d4d8", "● NO MIC"
-            key = (text, bg, fg)
-            if key != last_colors[0]:
-                last_colors[0] = key
+            if state != last_state[0]:
+                last_state[0] = state
+                if state == "live":
+                    bg, fg, text = "#14532d", "#bbf7d0", "● MIC LIVE"
+                elif state == "muted":
+                    bg, fg, text = "#7f1d1d", "#fecaca", "● MIC MUTED"
+                else:
+                    bg, fg, text = "#27272a", "#d4d4d8", "● NO MIC"
                 root.configure(bg=bg)
                 label.configure(text=text, bg=bg, fg=fg)
-                if anchor[0]:  # text length changed: keep the same corner
-                    place(anchor[0])
-            elif text != last_text[0]:
-                label.configure(text=text)
-                if anchor[0]:
-                    place(anchor[0])
-            last_text[0] = text
-            root.after(250, refresh)
+            root.after(500, refresh)
 
         apply_scale()
         refresh()  # sets the real text first, then anchors by its true width
