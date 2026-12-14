@@ -41,7 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from classifier import FRAME_SAMPLES, SAMPLE_RATE, SpeechDetector  # noqa: E402
-from controller import AutoMuteController  # noqa: E402
+from controller import AutoMuteController, PushToTalk  # noqa: E402
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -52,6 +52,7 @@ DEFAULT_CONFIG = {
     "overlay_enabled": True,
     "overlay_scale": 1.0,
     "enable_hotkeys": False,       # Silence already owns Alt+Z / Alt+Q -- see README
+    "push_to_talk_key": "left_alt",  # hold to talk; "" disables. left_alt/right_alt/left_ctrl/...
     "poll_seconds": 0.5,
 }
 
@@ -277,6 +278,106 @@ def hotkey_thread(action_q: queue.Queue, stop: threading.Event) -> None:
         user32.UnregisterHotKey(None, hotkey_id)
 
 
+PTT_VK = {
+    "left_alt": 0xA4,
+    "right_alt": 0xA5,
+    "left_ctrl": 0xA2,
+    "right_ctrl": 0xA3,
+    "left_shift": 0xA0,
+    "right_shift": 0xA1,
+    "caps_lock": 0x14,
+    "space": 0x20,
+}
+_MODIFIER_VKS = {0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
+
+
+def ptt_thread(action_q: queue.Queue, stop: threading.Event, vk: int, label: str) -> None:
+    """Low-level keyboard hook for hold-to-talk.
+
+    Never swallows keys (always CallNextHookEx), so shortcuts like
+    Alt+Tab keep working; the main loop decides what a press/hold/
+    release means via PushToTalk. Events are also reported for
+    other keys pressed while the PTT key is held ("combo" detection).
+    """
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    WH_KEYBOARD_LL = 13
+    WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
+    WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105  # Alt arrives as SYSKEY
+
+    class KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("vkCode", ctypes.c_ulong),
+            ("scanCode", ctypes.c_ulong),
+            ("flags", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    HOOKPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_size_t
+    )
+
+    def proc(n_code, w_param, l_param):
+        if n_code >= 0 and l_param:
+            kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
+            is_up = w_param in (WM_KEYUP, WM_SYSKEYUP)
+            if kb.vkCode == vk:
+                if is_down:
+                    action_q.put("ptt_down")
+                elif is_up:
+                    action_q.put("ptt_up")
+            elif is_down and int(kb.vkCode) not in _MODIFIER_VKS:
+                action_q.put("ptt_combo")
+        return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+    callback = HOOKPROC(proc)  # kept alive for the thread's lifetime
+    # 64-bit handles: ctypes defaults truncate these to c_int, which
+    # makes SetWindowsHookEx fail / overflow (observed live).
+    kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+    user32.SetWindowsHookExW.argtypes = [
+        ctypes.c_int, HOOKPROC, ctypes.c_void_p, ctypes.c_ulong,
+    ]
+    user32.SetWindowsHookExW.restype = ctypes.c_void_p
+    user32.CallNextHookEx.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_size_t,
+    ]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+    hook = user32.SetWindowsHookExW(
+        WH_KEYBOARD_LL, callback, kernel32.GetModuleHandleW(None), 0
+    )
+    if not hook:
+        log.warning("could not install push-to-talk keyboard hook")
+        return
+    log.info("push-to-talk: hold %s to talk, release to mute", label)
+
+    class MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", ctypes.c_void_p),
+            ("message", ctypes.c_uint),
+            ("wParam", ctypes.c_size_t),
+            ("lParam", ctypes.c_size_t),
+            ("time", ctypes.c_ulong),
+            ("pt_x", ctypes.c_long),
+            ("pt_y", ctypes.c_long),
+        ]
+
+    msg = MSG()
+    try:
+        while not stop.is_set():
+            got = user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1)
+            if got:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            else:
+                time.sleep(0.01)
+    finally:
+        user32.UnhookWindowsHookEx(hook)
+
+
 # ----------------------------------------------------------------------
 # --check-devices
 # ----------------------------------------------------------------------
@@ -383,7 +484,7 @@ def check_devices(cfg: dict, probe_seconds: float) -> int:
 # Main loop
 # ----------------------------------------------------------------------
 
-def run(cfg: dict, dry_run: bool) -> int:
+def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
     import numpy as np
 
     from audio_control import DryRunBackend, LinearResampler, PycawMicBackend
@@ -413,13 +514,15 @@ def run(cfg: dict, dry_run: bool) -> int:
     overlay_proc = None
     overlay_state_file = os.path.join(HERE, ".overlay-state.json")
     overlay_quit_file = os.path.join(HERE, ".overlay-quit.request")
+    seconds_request_file = os.path.join(HERE, ".seconds-request.json")
     if cfg.get("overlay_enabled", True):
         import subprocess
 
-        try:
-            os.remove(overlay_quit_file)
-        except OSError:
-            pass
+        for stale in (overlay_quit_file, seconds_request_file):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
         try:
             overlay_proc = subprocess.Popen(
                 [sys.executable, os.path.join(HERE, "overlay.py"),
@@ -447,6 +550,7 @@ def run(cfg: dict, dry_run: bool) -> int:
         payload = json.dumps({
             "state": state,
             "countdown": controller.seconds_to_mute(now),
+            "seconds": controller.silence_seconds,
         })
         try:
             tmp = overlay_state_file + ".tmp"
@@ -460,6 +564,19 @@ def run(cfg: dict, dry_run: bool) -> int:
         threading.Thread(
             target=hotkey_thread, args=(action_q, stop), daemon=True, name="hotkeys"
         ).start()
+
+    ptt = PushToTalk()
+    ptt_key_name = str(cfg.get("push_to_talk_key") or "").strip().lower()
+    if ptt_key_name in PTT_VK:
+        threading.Thread(
+            target=ptt_thread,
+            args=(action_q, stop, PTT_VK[ptt_key_name], ptt_key_name.replace("_", " ")),
+            daemon=True,
+            name="push-to-talk",
+        ).start()
+    elif ptt_key_name:
+        log.warning("unknown push_to_talk_key %r (use one of %s or empty)",
+                    ptt_key_name, ", ".join(sorted(PTT_VK)))
 
     if cfg.get("mute_on_startup") and not dry_run:
         n = controller.force_mute()
@@ -480,7 +597,7 @@ def run(cfg: dict, dry_run: bool) -> int:
         while not stop.is_set():
             now = time.monotonic()
 
-            # Companion hotkeys (only if enabled in config).
+            # Hotkeys / push-to-talk events.
             while True:
                 try:
                     action = action_q.get_nowait()
@@ -491,7 +608,25 @@ def run(cfg: dict, dry_run: bool) -> int:
                     controller.force_mute()
                 elif action == "unmute":
                     log.info("hotkey Alt+Q: unmuting all microphones")
+                    ptt.hotkey_unmute()
                     controller.force_unmute(now)
+                elif action == "ptt_down":
+                    if ptt.press(controller.is_muted) == "unmute":
+                        log.info("push-to-talk: key held -- mic live")
+                        controller.force_unmute(now)
+                elif action == "ptt_combo":
+                    ptt.other_key()
+                elif action == "ptt_up":
+                    outcome = ptt.release()
+                    if outcome == "mute":
+                        log.info("push-to-talk: released -- mic muted")
+                        controller.detector.reset(now)
+                        controller.force_mute()
+                    elif outcome == "restore_mute":
+                        log.info("push-to-talk: shortcut combo -- restoring muted")
+                        controller.force_mute()
+                    elif outcome == "stay_live":
+                        log.info("push-to-talk: combo/hotkey -- staying live")
 
             # Poll Windows mute state (catches Silence hotkeys etc.).
             if now - last_poll >= float(cfg.get("poll_seconds", 0.5)):
@@ -501,7 +636,34 @@ def run(cfg: dict, dry_run: bool) -> int:
                     log.info("mic live again -- countdown restarted")
                 elif transition == "external_mute":
                     log.info("mic muted (Silence/hotkey/Windows)")
-                if controller.tick(now) == "auto_muted":
+                # Seconds change requested from the icon menu
+                # (presets or typed custom value): apply + persist.
+                if os.path.exists(seconds_request_file):
+                    try:
+                        with open(seconds_request_file, encoding="utf-8") as fh:
+                            requested = int(json.load(fh)["seconds"])
+                        requested = max(1, min(120, requested))
+                        controller.silence_seconds = float(requested)
+                        cfg["silence_seconds"] = requested
+                        controller.detector.reset(now)
+                        if config_path:
+                            try:
+                                on_disk = json.load(open(config_path, encoding="utf-8"))
+                            except Exception:
+                                on_disk = {}
+                            on_disk["silence_seconds"] = requested
+                            with open(config_path, "w", encoding="utf-8") as fh:
+                                json.dump(on_disk, fh, indent=2)
+                        log.info("auto-mute delay set to %ss (from icon menu)", requested)
+                    except Exception as exc:
+                        log.warning("bad seconds request ignored: %s", exc)
+                    try:
+                        os.remove(seconds_request_file)
+                    except OSError:
+                        pass
+                if ptt.active:
+                    controller.detector.reset(now)  # spoken hold: never auto-mute mid-hold
+                elif controller.tick(now) == "auto_muted":
                     log.info("no speech for %.0fs -- muted all microphones", cfg["silence_seconds"])
                 write_overlay_state(now)
                 if overlay_proc is not None and os.path.exists(overlay_quit_file):
@@ -562,7 +724,7 @@ def run(cfg: dict, dry_run: bool) -> int:
                 overlay_proc.terminate()
             except Exception:
                 pass
-        for stale in (overlay_quit_file, overlay_state_file):
+        for stale in (overlay_quit_file, overlay_state_file, seconds_request_file):
             try:
                 os.remove(stale)
             except OSError:
@@ -592,7 +754,7 @@ def main(argv=None) -> int:
     if args.no_overlay:
         cfg["overlay_enabled"] = False
     dry_run = bool(args.dry_run or cfg.get("dry_run"))
-    return run(cfg, dry_run)
+    return run(cfg, dry_run, args.config)
 
 
 if __name__ == "__main__":

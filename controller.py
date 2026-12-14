@@ -124,3 +124,52 @@ class AutoMuteController:
             self.we_muted = False
             self.detector.reset(now)
         return acted
+
+
+class PushToTalk:
+    """Hold-to-talk state machine (e.g. hold Left Alt to talk).
+
+    Press: remember whether the mic was muted, then go live.
+    Release: mute again -- unless the hold was really a shortcut
+    combo (another key was pressed while held), in which case
+    restore the pre-hold state, or Alt+Q was used during the hold,
+    in which case stay live (the hotkey said so).
+
+    Pure logic; the keyboard hook thread only feeds it events.
+    """
+
+    def __init__(self) -> None:
+        self.active = False
+        self._prev_muted: bool | None = None
+        self._combo = False
+        self._hotkey_live = False
+
+    def press(self, currently_muted: bool | None) -> str | None:
+        """Returns 'unmute' when the caller should go live."""
+        if self.active:
+            return None  # key repeat while held
+        self.active = True
+        self._prev_muted = currently_muted
+        self._combo = False
+        self._hotkey_live = False
+        return "unmute"
+
+    def other_key(self) -> None:
+        if self.active:
+            self._combo = True
+
+    def hotkey_unmute(self) -> None:
+        if self.active:
+            self._hotkey_live = True
+
+    def release(self) -> str | None:
+        """Returns 'mute', 'restore_mute', 'stay_live', or None."""
+        if not self.active:
+            return None
+        self.active = False
+        if self._hotkey_live:
+            return "stay_live"
+        if self._combo:
+            # It was a shortcut combo (Alt+Tab etc.), not talking.
+            return "restore_mute" if self._prev_muted else "stay_live"
+        return "mute"

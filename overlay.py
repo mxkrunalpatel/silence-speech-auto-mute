@@ -39,11 +39,13 @@ class StatusOverlay:
     Callbacks (all optional): on_hide(), on_quit()
     """
 
-    def __init__(self, get_status, scale: float = 1.0, on_hide=None, on_quit=None):
+    def __init__(self, get_status, scale: float = 1.0, on_hide=None, on_quit=None,
+                 on_seconds_request=None):
         self._get_status = get_status
         self._scale = float(scale)
         self._on_hide = on_hide
         self._on_quit = on_quit
+        self._on_seconds_request = on_seconds_request
         self._thread: threading.Thread | None = None
         self._quit_requested = threading.Event()
         self._root = None
@@ -150,7 +152,36 @@ class StatusOverlay:
                 self._on_quit()
             root.destroy()
 
+        current_seconds = [5]
+
+        def request_seconds(value) -> None:
+            if self._on_seconds_request is not None:
+                self._on_seconds_request(int(value))
+
+        def ask_custom_seconds() -> None:
+            from tkinter import simpledialog
+
+            value = simpledialog.askinteger(
+                "Auto-mute delay",
+                "Mute after no speech for (seconds, 1-120):",
+                initialvalue=int(current_seconds[0]),
+                minvalue=1,
+                maxvalue=120,
+                parent=root,
+            )
+            if value is not None:
+                request_seconds(value)
+
         menu = tk.Menu(root, tearoff=0)
+        delay_menu = tk.Menu(menu, tearoff=0)
+        for preset in (3, 5, 10, 15, 30, 60):
+            delay_menu.add_command(
+                label=f"{preset} seconds",
+                command=lambda v=preset: request_seconds(v),
+            )
+        delay_menu.add_separator()
+        delay_menu.add_command(label="Custom seconds...", command=ask_custom_seconds)
+        menu.add_cascade(label="Auto-mute after silence", menu=delay_menu)
         size_menu = tk.Menu(menu, tearoff=0)
         for name, val in SIZES.items():
             size_menu.add_command(
@@ -227,6 +258,8 @@ class StatusOverlay:
                 status = {}
             state = status.get("state", "unknown")
             countdown = status.get("countdown")
+            if status.get("seconds"):
+                current_seconds[0] = status["seconds"]
             if state == "live":
                 bg, fg = "#14532d", "#bbf7d0"
                 if countdown is not None:
@@ -304,7 +337,23 @@ def file_demo(state_file: str, quit_file: str | None, scale: float = 1.0) -> Non
             except Exception:
                 pass
 
-    ov = StatusOverlay(read_status, scale=scale, on_quit=on_quit)
+    def on_seconds_request(value):
+        import json
+        import os
+
+        request_file = os.path.join(
+            os.path.dirname(os.path.abspath(state_file)), ".seconds-request.json"
+        )
+        try:
+            tmp = request_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"seconds": int(value)}, fh)
+            os.replace(tmp, request_file)
+        except Exception:
+            pass
+
+    ov = StatusOverlay(read_status, scale=scale, on_quit=on_quit,
+                       on_seconds_request=on_seconds_request)
     ov.start()
     try:
         while True:
