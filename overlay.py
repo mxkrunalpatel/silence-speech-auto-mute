@@ -1,16 +1,17 @@
 """Always-on-top corner mic-status icon for Speech Auto-Mute.
 
-Deliberately boring: a fixed-size, completely static label -- no
-animation, no pulsing, no countdown text to redraw. (Animated
-overlays are hard to read at a glance; this one just sits there.)
+Deliberately boring: a fixed-size label -- no animation, no
+pulsing, no moving. Only the countdown digit changes, once a
+second, inside a box that never moves or resizes.
 
-  green  "MIC LIVE"      -- microphones are open
+  green  "MIC LIVE · 5s" -- microphones open, seconds until the
+                            speech auto-mute fires if nobody talks
   red    "MIC MUTED"     -- all microphones muted
   grey   "NO MIC"        -- no active microphone found
 
-The window changes only when the state itself changes. Right-click
-for size (Small/Medium/Large, or mouse wheel), corner position,
-opacity, click-through, or hide. Drag with the left mouse button.
+Right-click for size (Small/Medium/Large, or mouse wheel), corner
+position, opacity, click-through, or hide. Drag with the left
+mouse button.
 
 Silence itself also has an overlay (Settings -> Overlay) with a
 pulsing halo animation; on the test PC that overlay is disabled
@@ -211,12 +212,13 @@ class StatusOverlay:
             widget.bind("<Button-3>", on_button3)
             widget.bind("<MouseWheel>", on_wheel)
 
-        last_state = [None]
+        last_shown = [None]
 
         def refresh() -> None:
-            # Static by design: repaint only when the state itself
-            # changes. No countdown text, no per-tick relayout -- the
-            # window must never appear to pulse, jump, or flicker.
+            # Fixed-size window: only the text inside can change.
+            # The live countdown digit updates once a second (users
+            # liked seeing it), but geometry/position never move, so
+            # there is no pulsing, jumping, or flicker.
             if self._quit_requested.is_set() or hidden[0]:
                 return
             try:
@@ -224,17 +226,26 @@ class StatusOverlay:
             except Exception:
                 status = {}
             state = status.get("state", "unknown")
-            if state != last_state[0]:
-                last_state[0] = state
-                if state == "live":
-                    bg, fg, text = "#14532d", "#bbf7d0", "● MIC LIVE"
-                elif state == "muted":
-                    bg, fg, text = "#7f1d1d", "#fecaca", "● MIC MUTED"
+            countdown = status.get("countdown")
+            if state == "live":
+                bg, fg = "#14532d", "#bbf7d0"
+                if countdown is not None:
+                    shown = ("live", int(countdown + 0.999))
+                    text = f"● MIC LIVE · {int(countdown + 0.999)}s"
                 else:
-                    bg, fg, text = "#27272a", "#d4d4d8", "● NO MIC"
+                    shown = ("live", None)
+                    text = "● MIC LIVE"
+            elif state == "muted":
+                bg, fg, text = "#7f1d1d", "#fecaca", "● MIC MUTED"
+                shown = ("muted", None)
+            else:
+                bg, fg, text = "#27272a", "#d4d4d8", "● NO MIC"
+                shown = ("unknown", None)
+            if shown != last_shown[0]:
+                last_shown[0] = shown
                 root.configure(bg=bg)
                 label.configure(text=text, bg=bg, fg=fg)
-            root.after(500, refresh)
+            root.after(250, refresh)
 
         apply_scale()
         refresh()  # sets the real text first, then anchors by its true width
