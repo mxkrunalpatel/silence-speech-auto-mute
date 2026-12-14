@@ -53,6 +53,9 @@ DEFAULT_CONFIG = {
     "overlay_scale": 1.0,
     "enable_hotkeys": False,       # Silence already owns Alt+Z / Alt+Q -- see README
     "push_to_talk_key": "left_alt",  # hold to talk; "" disables. left_alt/right_alt/left_ctrl/...
+    "voice_commands": True,        # say the wake word while live to stay live
+    "wake_word": "delta",
+    "voice_model_path": "",        # empty = ./vosk-model-small-en-us-0.15 (auto-downloaded once)
     "poll_seconds": 0.5,
 }
 
@@ -515,10 +518,11 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
     overlay_state_file = os.path.join(HERE, ".overlay-state.json")
     overlay_quit_file = os.path.join(HERE, ".overlay-quit.request")
     seconds_request_file = os.path.join(HERE, ".seconds-request.json")
+    wakeword_request_file = os.path.join(HERE, ".wakeword-request.json")
     if cfg.get("overlay_enabled", True):
         import subprocess
 
-        for stale in (overlay_quit_file, seconds_request_file):
+        for stale in (overlay_quit_file, seconds_request_file, wakeword_request_file):
             try:
                 os.remove(stale)
             except OSError:
@@ -551,6 +555,7 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
             "state": state,
             "countdown": controller.seconds_to_mute(now),
             "seconds": controller.silence_seconds,
+            "wake_word": wake_word_holder[0],
         })
         try:
             tmp = overlay_state_file + ".tmp"
@@ -564,6 +569,24 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
         threading.Thread(
             target=hotkey_thread, args=(action_q, stop), daemon=True, name="hotkeys"
         ).start()
+
+    # Voice commands (only while live; muted mic sends silence).
+    wake_word_holder = [str(cfg.get("wake_word") or "delta")]
+    voice_q: queue.Queue | None = queue.Queue(maxsize=200)
+    if cfg.get("voice_commands", True):
+        from voice_commands import voice_thread
+
+        model_dir = str(cfg.get("voice_model_path") or "").strip() or os.path.join(
+            HERE, "vosk-model-small-en-us-0.15"
+        )
+        threading.Thread(
+            target=voice_thread,
+            args=(voice_q, action_q, stop, wake_word_holder, model_dir),
+            daemon=True,
+            name="voice-commands",
+        ).start()
+    else:
+        voice_q = None
 
     ptt = PushToTalk()
     ptt_key_name = str(cfg.get("push_to_talk_key") or "").strip().lower()
@@ -591,6 +614,20 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
     last_stream_try = 0.0
     current_device_key = None
 
+    def persist_config(key, value) -> None:
+        if not config_path:
+            return
+        try:
+            on_disk = json.load(open(config_path, encoding="utf-8"))
+        except Exception:
+            on_disk = {}
+        on_disk[key] = value
+        try:
+            with open(config_path, "w", encoding="utf-8") as fh:
+                json.dump(on_disk, fh, indent=2)
+        except OSError as exc:
+            log.warning("could not save %s to config: %s", key, exc)
+
     log.info("started: auto-mute after %.0fs without speech (enabled=%s, dry_run=%s)",
              cfg["silence_seconds"], controller.enabled, dry_run)
     try:
@@ -610,6 +647,14 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
                     log.info("hotkey Alt+Q: unmuting all microphones")
                     ptt.hotkey_unmute()
                     controller.force_unmute(now)
+                elif action == "voice_wake":
+                    controller.detector.reset(now)
+                    log.info("voice command %r heard -- staying live (timer reset)",
+                             wake_word_holder[0])
+                elif action == "voice_mute":
+                    log.info("voice command %r + mute -- muting all microphones",
+                             wake_word_holder[0])
+                    controller.force_mute()
                 elif action == "ptt_down":
                     if ptt.press(controller.is_muted) == "unmute":
                         log.info("push-to-talk: key held -- mic live")
@@ -646,19 +691,32 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
                         controller.silence_seconds = float(requested)
                         cfg["silence_seconds"] = requested
                         controller.detector.reset(now)
-                        if config_path:
-                            try:
-                                on_disk = json.load(open(config_path, encoding="utf-8"))
-                            except Exception:
-                                on_disk = {}
-                            on_disk["silence_seconds"] = requested
-                            with open(config_path, "w", encoding="utf-8") as fh:
-                                json.dump(on_disk, fh, indent=2)
+                        persist_config("silence_seconds", requested)
                         log.info("auto-mute delay set to %ss (from icon menu)", requested)
                     except Exception as exc:
                         log.warning("bad seconds request ignored: %s", exc)
                     try:
                         os.remove(seconds_request_file)
+                    except OSError:
+                        pass
+                # Wake-word change requested from the icon menu.
+                if os.path.exists(wakeword_request_file):
+                    try:
+                        from voice_commands import sanitize_wake_word
+
+                        with open(wakeword_request_file, encoding="utf-8") as fh:
+                            word = sanitize_wake_word(json.load(fh).get("word"))
+                        if word:
+                            wake_word_holder[0] = word
+                            cfg["wake_word"] = word
+                            persist_config("wake_word", word)
+                            log.info("wake word set to %r (from icon menu)", word)
+                        else:
+                            log.warning("bad wake-word request ignored")
+                    except Exception as exc:
+                        log.warning("bad wake-word request ignored: %s", exc)
+                    try:
+                        os.remove(wakeword_request_file)
                     except OSError:
                         pass
                 if ptt.active:
@@ -698,6 +756,19 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
                     got_any = True
                     frame_parts.append(resampler.process(chunk))
                     frame_buffered += frame_parts[-1].size
+                    if voice_q is not None and frame_parts[-1].size:
+                        piece = np.array(frame_parts[-1], dtype="float32", copy=True)
+                        try:
+                            voice_q.put_nowait((ts, piece))
+                        except queue.Full:
+                            try:
+                                voice_q.get_nowait()
+                            except queue.Empty:
+                                pass
+                            try:
+                                voice_q.put_nowait((ts, piece))
+                            except queue.Full:
+                                pass
                     while frame_buffered >= FRAME_SAMPLES:
                         data = np.concatenate(frame_parts) if len(frame_parts) > 1 else frame_parts[0]
                         frame = data[:FRAME_SAMPLES]
@@ -724,7 +795,8 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
                 overlay_proc.terminate()
             except Exception:
                 pass
-        for stale in (overlay_quit_file, overlay_state_file, seconds_request_file):
+        for stale in (overlay_quit_file, overlay_state_file, seconds_request_file,
+                      wakeword_request_file):
             try:
                 os.remove(stale)
             except OSError:

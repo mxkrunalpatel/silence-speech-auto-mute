@@ -52,6 +52,14 @@ you start talking again. Windows mutes the microphone endpoint
 itself, so while muted there is no audio left to listen to — in
 every app. That's why unmuting is a hotkey press. (Auto-unmute would
 need a virtual microphone in the middle; possible future work.)
+Hold-to-talk (above) is usually the better answer.
+
+**Voice commands while live:** say the wake word (default
+**"Delta"**, changeable via the icon menu → *Wake word…*) and the
+no-speech countdown resets — you stay live. Say **"Delta mute"**
+to mute by voice. Offline recognition (Vosk small model,
+auto-downloaded once); nothing leaves the PC. As explained above,
+this only works while the mic is already live.
 
 ## Corner status icon
 
@@ -111,6 +119,7 @@ watch what it recognises. Typing alone should produce no "speech!".
 | `overlay_enabled` / `overlay_scale` | `true` / `1.0` | Corner icon on/off and size |
 | `enable_hotkeys` | `false` | Companion's own Alt+Z/Alt+Q. Leave off unless you run without Silence — Silence already owns these keys |
 | `push_to_talk_key` | `"left_alt"` | Hold-to-talk key: `left_alt`, `right_alt`, `left_ctrl`, `right_ctrl`, `left_shift`, `right_shift`, `caps_lock`, `space`, or `""` to disable |
+| `voice_commands` / `wake_word` | `true` / `"delta"` | Say the wake word while live to reset the timer; `"<word> mute"` mutes. Change the word from the icon menu (*Wake word…*) |
 | `dry_run` | `false` | Log instead of muting |
 
 ## Tests

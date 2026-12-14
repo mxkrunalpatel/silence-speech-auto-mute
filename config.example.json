@@ -8,5 +8,8 @@
   "overlay_scale": 1.0,
   "enable_hotkeys": false,
   "push_to_talk_key": "left_alt",
+  "voice_commands": true,
+  "wake_word": "delta",
+  "voice_model_path": "",
   "poll_seconds": 0.5
 }

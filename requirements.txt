@@ -2,3 +2,4 @@ numpy
 sounddevice
 pycaw
 comtypes
+vosk

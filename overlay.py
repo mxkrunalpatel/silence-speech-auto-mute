@@ -40,12 +40,13 @@ class StatusOverlay:
     """
 
     def __init__(self, get_status, scale: float = 1.0, on_hide=None, on_quit=None,
-                 on_seconds_request=None):
+                 on_seconds_request=None, on_wake_word_request=None):
         self._get_status = get_status
         self._scale = float(scale)
         self._on_hide = on_hide
         self._on_quit = on_quit
         self._on_seconds_request = on_seconds_request
+        self._on_wake_word_request = on_wake_word_request
         self._thread: threading.Thread | None = None
         self._quit_requested = threading.Event()
         self._root = None
@@ -153,6 +154,7 @@ class StatusOverlay:
             root.destroy()
 
         current_seconds = [5]
+        current_wake = ["delta"]
 
         def request_seconds(value) -> None:
             if self._on_seconds_request is not None:
@@ -182,6 +184,21 @@ class StatusOverlay:
         delay_menu.add_separator()
         delay_menu.add_command(label="Custom seconds...", command=ask_custom_seconds)
         menu.add_cascade(label="Auto-mute after silence", menu=delay_menu)
+
+        def ask_wake_word() -> None:
+            from tkinter import simpledialog
+
+            value = simpledialog.askstring(
+                "Wake word",
+                "Say this word while the mic is live to stay live\n"
+                "('<word> mute' mutes). Single word:",
+                initialvalue=current_wake[0],
+                parent=root,
+            )
+            if value and self._on_wake_word_request is not None:
+                self._on_wake_word_request(value)
+
+        menu.add_command(label="Wake word...", command=ask_wake_word)
         size_menu = tk.Menu(menu, tearoff=0)
         for name, val in SIZES.items():
             size_menu.add_command(
@@ -260,6 +277,8 @@ class StatusOverlay:
             countdown = status.get("countdown")
             if status.get("seconds"):
                 current_seconds[0] = status["seconds"]
+            if status.get("wake_word"):
+                current_wake[0] = status["wake_word"]
             if state == "live":
                 bg, fg = "#14532d", "#bbf7d0"
                 if countdown is not None:
@@ -352,8 +371,24 @@ def file_demo(state_file: str, quit_file: str | None, scale: float = 1.0) -> Non
         except Exception:
             pass
 
+    def on_wake_word_request(word):
+        import json
+        import os
+
+        request_file = os.path.join(
+            os.path.dirname(os.path.abspath(state_file)), ".wakeword-request.json"
+        )
+        try:
+            tmp = request_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"word": str(word)}, fh)
+            os.replace(tmp, request_file)
+        except Exception:
+            pass
+
     ov = StatusOverlay(read_status, scale=scale, on_quit=on_quit,
-                       on_seconds_request=on_seconds_request)
+                       on_seconds_request=on_seconds_request,
+                       on_wake_word_request=on_wake_word_request)
     ov.start()
     try:
         while True:
