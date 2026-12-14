@@ -43,6 +43,7 @@ The same detector logic is also being added to Silence itself
 | **hold `Left Alt`** | **Push-to-talk: mic live while held, muted on release** | Companion (`push_to_talk_key` in config; change the key or set `""` to disable) |
 | `Ctrl+Alt+↑` / `↓` | Delay +1s / −1s (saved instantly) | Companion hotkeys (with `enable_hotkeys`) |
 | Double-click corner icon | Toggle mute/unmute | Left double-click, or double right-click (single right-click still opens the menu) |
+| **Hold right mouse button + draw a circle, release** | **Toggle mute/unmute (mouse gesture, anywhere)** | Companion mouse hook (`mouse_circle_gesture`; button configurable to `middle`). The app still receives the drag — only a completed circle toggles |
 
 Push-to-talk notes: the key is never swallowed, so shortcuts like
 Alt+Tab still work — if you press another key while holding it, the
@@ -124,6 +125,7 @@ watch what it recognises. Typing alone should produce no "speech!".
 | `enable_hotkeys` | `false` | Companion's own Alt+Z/Alt+Q. Leave off unless you run without Silence — Silence already owns these keys |
 | `push_to_talk_key` | `"left_alt"` | Hold-to-talk key: `left_alt`, `right_alt`, `left_ctrl`, `right_ctrl`, `left_shift`, `right_shift`, `caps_lock`, `space`, or `""` to disable |
 | `voice_commands` / `wake_word` | `true` / `"delta"` | Say the wake word while live to reset the timer; `"<word> mute"` mutes. Change the word from the icon menu (*Wake word…*) |
+| `mouse_circle_gesture` / `mouse_gesture_button` | `true` / `"right"` | Hold the button and draw a circle anywhere to toggle mute |
 | `dry_run` | `false` | Log instead of muting |
 
 ## Tests
