@@ -34,8 +34,12 @@ Last updated: 2026-12-11 (evening session)
   unmute path. Verified with recorded speech through the real
   recognizer thread (wake + mute events) and live request switching.
   Recognition is grammar-constrained to "<word>"/"<word> mute"
-  (free-form small model missed the user's real voice). Quick delay
+  (free-form small model missed the user's real voice; grammar
+  version heard the user say "delta" repeatedly). Quick delay
   adjust: mouse wheel on icon (±1s, Shift ±5s) and Ctrl+Alt+↑/↓.
+  Mouse circle gesture: hold right button + draw a circle anywhere
+  (hook never swallows events) toggles mute on release. Verified
+  live with a synthetic drawn circle toggling the headset mute.
   Double-click icon (left or right) toggles mute; single right-click
   menu delayed 400ms so double-right-click can cancel it. Overlay
   anchored to the primary monitor (virtual-desktop coords had put

@@ -53,6 +53,8 @@ DEFAULT_CONFIG = {
     "overlay_scale": 1.0,
     "enable_hotkeys": False,       # Silence already owns Alt+Z / Alt+Q -- see README
     "push_to_talk_key": "left_alt",  # hold to talk; "" disables. left_alt/right_alt/left_ctrl/...
+    "mouse_circle_gesture": True,  # hold right button + draw a circle = toggle
+    "mouse_gesture_button": "right",  # or "middle"
     "voice_commands": True,        # say the wake word while live to stay live
     "voice_debug": False,          # log everything the recognizer hears
     "wake_word": "delta",
@@ -393,6 +395,105 @@ def ptt_thread(action_q: queue.Queue, stop: threading.Event, vk: int, label: str
         user32.UnhookWindowsHookEx(hook)
 
 
+def mouse_gesture_thread(
+    action_q: queue.Queue, stop: threading.Event, button: str = "right"
+) -> None:
+    """WH_MOUSE_LL hook: hold `button`, draw a circle, release = toggle.
+
+    Never swallows events (always CallNextHookEx): the app under the
+    cursor receives the drag exactly as usual. Only a completed
+    circle on release posts a toggle.
+    """
+    from gesture import is_circle_gesture
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    WH_MOUSE_LL = 14
+    WM_MOUSEMOVE = 0x0200
+    down_msg, up_msg = (
+        (0x0207, 0x0208) if button == "middle" else (0x0204, 0x0205)
+    )  # WM_RBUTTONDOWN/UP (middle: WM_MBUTTONDOWN/UP)
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    class MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("pt", POINT),
+            ("mouseData", ctypes.c_ulong),
+            ("flags", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    HOOKPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_size_t
+    )
+    points: list[tuple[int, int]] = []
+    tracking = [False]
+
+    def proc(n_code, w_param, l_param):
+        if n_code >= 0 and l_param:
+            info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            if w_param == down_msg:
+                tracking[0] = True
+                points.clear()
+                points.append((info.pt.x, info.pt.y))
+            elif w_param == WM_MOUSEMOVE and tracking[0]:
+                points.append((info.pt.x, info.pt.y))
+            elif w_param == up_msg and tracking[0]:
+                tracking[0] = False
+                points.append((info.pt.x, info.pt.y))
+                if is_circle_gesture(points):
+                    action_q.put("gesture_circle")
+                points.clear()
+        return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+    callback = HOOKPROC(proc)
+    kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+    user32.SetWindowsHookExW.argtypes = [
+        ctypes.c_int, HOOKPROC, ctypes.c_void_p, ctypes.c_ulong,
+    ]
+    user32.SetWindowsHookExW.restype = ctypes.c_void_p
+    user32.CallNextHookEx.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_size_t,
+    ]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+    hook = user32.SetWindowsHookExW(
+        WH_MOUSE_LL, callback, kernel32.GetModuleHandleW(None), 0
+    )
+    if not hook:
+        log.warning("could not install mouse gesture hook")
+        return
+    log.info("mouse circle gesture on (%s button): hold and draw a circle to toggle",
+             button)
+
+    class MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", ctypes.c_void_p),
+            ("message", ctypes.c_uint),
+            ("wParam", ctypes.c_size_t),
+            ("lParam", ctypes.c_size_t),
+            ("time", ctypes.c_ulong),
+            ("pt_x", ctypes.c_long),
+            ("pt_y", ctypes.c_long),
+        ]
+
+    msg = MSG()
+    try:
+        while not stop.is_set():
+            got = user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1)
+            if got:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            else:
+                time.sleep(0.008)
+    finally:
+        user32.UnhookWindowsHookEx(hook)
+
+
 # ----------------------------------------------------------------------
 # --check-devices
 # ----------------------------------------------------------------------
@@ -603,6 +704,14 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
     else:
         voice_q = None
 
+    if cfg.get("mouse_circle_gesture", True):
+        threading.Thread(
+            target=mouse_gesture_thread,
+            args=(action_q, stop, str(cfg.get("mouse_gesture_button") or "right").lower()),
+            daemon=True,
+            name="mouse-gesture",
+        ).start()
+
     ptt = PushToTalk()
     ptt_key_name = str(cfg.get("push_to_talk_key") or "").strip().lower()
     if ptt_key_name in PTT_VK:
@@ -684,6 +793,15 @@ def run(cfg: dict, dry_run: bool, config_path: str = "") -> int:
                     cfg["silence_seconds"] = new_seconds
                     persist_config("silence_seconds", new_seconds)
                     log.info("auto-mute delay set to %ss (hotkey)", new_seconds)
+                elif action == "gesture_circle":
+                    if controller.is_muted is None:
+                        log.info("mouse circle: no active microphone to toggle")
+                    elif controller.is_muted:
+                        log.info("mouse circle gesture: unmuting all microphones")
+                        controller.force_unmute(now)
+                    else:
+                        log.info("mouse circle gesture: muting all microphones")
+                        controller.force_mute()
                 elif action == "voice_wake":
                     controller.detector.reset(now)
                     log.info("voice command %r heard -- staying live (timer reset)",
