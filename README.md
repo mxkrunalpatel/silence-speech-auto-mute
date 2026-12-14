@@ -42,6 +42,7 @@ The same detector logic is also being added to Silence itself
 | `Ctrl+Alt+M` | Toggle | Silence default (if configured) |
 | **hold `Left Alt`** | **Push-to-talk: mic live while held, muted on release** | Companion (`push_to_talk_key` in config; change the key or set `""` to disable) |
 | `Ctrl+Alt+↑` / `↓` | Delay +1s / −1s (saved instantly) | Companion hotkeys (with `enable_hotkeys`) |
+| Double-click corner icon | Toggle mute/unmute | Left double-click, or double right-click (single right-click still opens the menu) |
 
 Push-to-talk notes: the key is never swallowed, so shortcuts like
 Alt+Tab still work — if you press another key while holding it, the
