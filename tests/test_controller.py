@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from audio_control import LinearResampler  # noqa: E402
 from classifier import FRAME_SAMPLES, SAMPLE_RATE, SpeechDetector  # noqa: E402
-from controller import AutoMuteController  # noqa: E402
+from controller import AutoMuteController, PushToTalk  # noqa: E402
 from test_classifier import feed, keyboard_clicks, voiced_speech  # noqa: E402
 
 
@@ -107,6 +107,40 @@ class TestController(unittest.TestCase):
         self.assertFalse(backend.unmuted is False)
         self.assertIsNone(ctl.tick(12.0))  # only 2s since unmute
         self.assertEqual(ctl.tick(16.0), "auto_muted")
+
+
+class TestPushToTalk(unittest.TestCase):
+    def test_pure_hold_release_mutes(self):
+        p = PushToTalk()
+        self.assertEqual(p.press(True), "unmute")
+        self.assertEqual(p.release(), "mute")
+
+    def test_repeat_press_ignored(self):
+        p = PushToTalk()
+        p.press(False)
+        self.assertIsNone(p.press(False))
+        self.assertEqual(p.release(), "mute")
+
+    def test_combo_restores_muted(self):
+        p = PushToTalk()
+        p.press(True)
+        p.other_key()  # e.g. Alt+Tab while held
+        self.assertEqual(p.release(), "restore_mute")
+
+    def test_combo_from_live_stays_live(self):
+        p = PushToTalk()
+        p.press(False)
+        p.other_key()
+        self.assertEqual(p.release(), "stay_live")
+
+    def test_alt_q_during_hold_stays_live(self):
+        p = PushToTalk()
+        p.press(True)
+        p.hotkey_unmute()
+        self.assertEqual(p.release(), "stay_live")
+
+    def test_release_without_press_is_noop(self):
+        self.assertIsNone(PushToTalk().release())
 
 
 class TestResampler(unittest.TestCase):

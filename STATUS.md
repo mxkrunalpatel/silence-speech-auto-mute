@@ -15,6 +15,17 @@ Last updated: 2026-12-11 (evening session)
   existed in the user's Silence config (`__all_microphones__` target),
   so the companion deliberately does not register them again (config
   option `enable_hotkeys` exists for running without Silence).
+  **Update (Dec 14):** Silence's same-activation mute verification
+  falsely fails on Bluetooth hands-free mics (AirPods), flashing
+  "Couldn't mute microphone" on every press — upstream fix is PR
+  vertopolkaLF/silence#80. Until that releases, this PC runs the
+  companion as control layer: Silence hotkeys cleared + its speech
+  timer off, companion `enable_hotkeys=true` owns Alt+Z/Alt+Q.
+  **Push-to-talk:** hold Left Alt = live, release = muted (combo
+  detection restores prior state; auto-mute paused while held).
+  **Icon menu seconds:** right-click icon → Auto-mute after silence
+  → presets or Custom… typed seconds (1–120), applied immediately
+  and persisted to config.json. Both verified live on Yealink/AirPods.
 - **Auto-start on PC:** `install.ps1` created scheduled task
   `SpeechAutoMute` (at logon, hidden `pythonw`) and started it.
   Silence itself was already set to launch on startup.

@@ -40,6 +40,12 @@ The same detector logic is also being added to Silence itself
 | `Alt+Z` | Mute all microphones | Silence (Settings → Hotkeys → "Mute microphone", target *All microphones*) |
 | `Alt+Q` | Unmute all microphones | Silence (Settings → Hotkeys → "Unmute microphone", target *All microphones*) |
 | `Ctrl+Alt+M` | Toggle | Silence default (if configured) |
+| **hold `Left Alt`** | **Push-to-talk: mic live while held, muted on release** | Companion (`push_to_talk_key` in config; change the key or set `""` to disable) |
+
+Push-to-talk notes: the key is never swallowed, so shortcuts like
+Alt+Tab still work — if you press another key while holding it, the
+release restores whatever state you had before (or stays live if
+you used Alt+Q). While held, the speech auto-mute timer is paused.
 
 One honest limitation: after auto-mute it cannot auto-*unmute* when
 you start talking again. Windows mutes the microphone endpoint
@@ -55,10 +61,13 @@ A small always-on-top icon shows the state at a glance:
 - **Red `MIC MUTED`** — all mics muted
 - **Grey `NO MIC`** — Windows has no active microphone
 
-Right-click it to change size (Small/Medium/Large, or mouse-wheel),
-move it to a corner, adjust opacity, or turn on click-through.
-Drag it anywhere with the left mouse button. Hide it from the same
-menu (the app keeps running).
+Right-click it for the menu: **Auto-mute after silence** lets you
+pick a preset (3–60s) or **Custom seconds…** to type any value
+1–120 — it applies immediately and is saved to `config.json`.
+The same menu changes size (Small/Medium/Large, or mouse-wheel),
+corner position, opacity, and click-through. Drag it anywhere with
+the left mouse button. Hide it from the same menu (the app keeps
+running).
 
 > Silence also has an overlay (Settings → Overlay). Use one or the
 > other — running both shows two icons doing the same job.
@@ -66,7 +75,10 @@ menu (the app keeps running).
 ## Install (starts with Windows)
 
 Requires Windows 10/11, Python 3.10+, and
-[Silence!](https://github.com/vertopolkaLF/silence) for the hotkeys.
+[Silence!](https://github.com/vertopolkaLF/silence) for its hotkeys —
+unless `enable_hotkeys` is on, in which case the companion owns
+Alt+Z/Alt+Q itself (the setup currently used on the test PC, where
+Silence's mute verification fails on Bluetooth hands-free mics).
 
 ```powershell
 .\install.ps1      # creates config.json if needed, task "SpeechAutoMute", starts now
@@ -98,6 +110,7 @@ watch what it recognises. Typing alone should produce no "speech!".
 | `mute_on_startup` | `false` | Mute as soon as the companion starts (Silence has its own version of this too) |
 | `overlay_enabled` / `overlay_scale` | `true` / `1.0` | Corner icon on/off and size |
 | `enable_hotkeys` | `false` | Companion's own Alt+Z/Alt+Q. Leave off unless you run without Silence — Silence already owns these keys |
+| `push_to_talk_key` | `"left_alt"` | Hold-to-talk key: `left_alt`, `right_alt`, `left_ctrl`, `right_ctrl`, `left_shift`, `right_shift`, `caps_lock`, `space`, or `""` to disable |
 | `dry_run` | `false` | Log instead of muting |
 
 ## Tests
