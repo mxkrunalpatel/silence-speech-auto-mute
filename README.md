@@ -76,7 +76,8 @@ Right-click it for the menu: **Auto-mute after silence** lets you
 pick a preset (3–60s) or **Custom seconds…** to type any value
 1–120 — it applies immediately and is saved to `config.json`.
 Quickest ways to change it: **mouse-wheel on the icon** (up =
-longer, down = shorter, Shift = ±5s) or **Ctrl+Alt+↑ / ↓** (±1s).
+longer, down = shorter, one notch = ±5s, Shift = fine ±1s) or
+**Ctrl+Alt+↑ / ↓** (±1s).
 The same menu changes size (Small/Medium/Large, or mouse-wheel),
 corner position, opacity, and click-through. Drag it anywhere with
 the left mouse button. Hide it from the same menu (the app keeps
